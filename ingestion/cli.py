@@ -16,6 +16,7 @@ import httpx
 from ingestion.config import IngestionSettings
 from ingestion.sources.base import SourceConnector
 from ingestion.sources.binance import BinanceConnector
+from ingestion.sources.mempool_space import MempoolSpaceConnector
 from ingestion.sources.truth_social import TruthSocialConnector
 from ingestion.state import StateStore
 from ingestion.storage import BronzeStorage
@@ -60,6 +61,7 @@ def build_registry() -> dict[str, SourceConnector]:
     connectors: tuple[SourceConnector, ...] = (
         TruthSocialConnector(),
         BinanceConnector(),
+        MempoolSpaceConnector(),
     )
     return {connector.name: connector for connector in connectors}
 
@@ -185,7 +187,7 @@ def _build_parser() -> argparse.ArgumentParser:
         sub.add_argument(
             "--source",
             default="all",
-            choices=["all", "truth_social", "binance"],
+            choices=["all", "truth_social", "binance", "mempool_space"],
             help="Source connector to execute (default: all)",
         )
     return parser

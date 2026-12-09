@@ -52,6 +52,11 @@ class IngestionSettings(BaseSettings):
     binance_initial_lookback_hours: int = 24
 
     truth_social_url: str = "https://ix.cnn.io/data/truth-social/truth_archive.json"
+
+    mempool_base_url: str = "https://mempool.space"
+    mempool_initial_lookback_hours: int = 720
+    mempool_request_delay_seconds: float = 0.05
+
     poll_interval_seconds: int = 300
     http_timeout_seconds: float = 30.0
 
