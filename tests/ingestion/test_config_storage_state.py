@@ -61,6 +61,8 @@ def test_settings_backfill_start_date_and_lag_defaults_and_validation(monkeypatc
     assert settings.ingestion_lag_minutes == 60
     assert settings.binance_interval == "1m"
     assert settings.mempool_request_delay_seconds == 0.3
+    assert not hasattr(settings, "binance_initial_lookback_hours")
+    assert not hasattr(settings, "mempool_initial_lookback_hours")
 
     monkeypatch.setenv("BACKFILL_START_DATE", "2022-10-01")
     monkeypatch.setenv("INGESTION_LAG_MINUTES", "120")

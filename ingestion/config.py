@@ -51,12 +51,10 @@ class IngestionSettings(BaseSettings):
         "TRUMPUSDT",
     ]
     binance_interval: str = "1m"
-    binance_initial_lookback_hours: int = 24
 
     truth_social_url: str = "https://ix.cnn.io/data/truth-social/truth_archive.json"
 
     mempool_base_url: str = "https://mempool.space"
-    mempool_initial_lookback_hours: int = 720
     mempool_request_delay_seconds: float = Field(default=0.3, ge=0.0)
 
     backfill_start_date: date = date(2025, 1, 18)

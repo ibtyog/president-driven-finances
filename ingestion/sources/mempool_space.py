@@ -4,26 +4,22 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import time
 from collections import defaultdict
-from collections.abc import Callable
-from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
 import pyarrow as pa
 
 from ingestion.config import IngestionSettings
+from ingestion.http import DEFAULT_RATE_LIMIT_DELAYS, get_json_with_retry, get_with_retry
 from ingestion.sources.base import IngestionResult
 from ingestion.state import StateStore
 from ingestion.storage import BronzeStorage
 
 logger = logging.getLogger(__name__)
-
-# Bitcoin allows block timestamps up to ~2 hours behind previous blocks in edge cases.
-_BLOCK_TIMESTAMP_JITTER_SEC = 2 * 3600
 
 MEMPOOL_BLOCK_ARROW_SCHEMA = pa.schema(
     [
@@ -47,23 +43,26 @@ MEMPOOL_BLOCK_ARROW_SCHEMA = pa.schema(
 )
 
 
-def _parse_retry_after(value: str | None, now: datetime | None = None) -> float:
-    """Parse an HTTP Retry-After header (seconds or HTTP-date) into non-negative seconds."""
-    if not value or not value.strip():
-        return 0.0
-    text = value.strip()
-    try:
-        seconds = float(text)
-    except ValueError:
-        try:
-            target = parsedate_to_datetime(text)
-        except (TypeError, ValueError):
-            return 0.0
-        if target.tzinfo is None:
-            target = target.replace(tzinfo=UTC)
-        ref = now if now is not None else datetime.now(UTC)
-        return max(0.0, (target - ref).total_seconds())
-    return max(0.0, seconds) if math.isfinite(seconds) else 0.0
+def _is_non_bool_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_block(block: Any) -> dict[str, Any]:
+    if not isinstance(block, dict):
+        raise TypeError(f"Expected dict block from mempool.space, got {type(block).__name__}")
+    block_id = block.get("id")
+    if not isinstance(block_id, str) or not block_id.strip():
+        raise ValueError(f"Invalid block id in mempool.space payload: {block_id!r}")
+    height = block.get("height")
+    if not _is_non_bool_int(height) or height < 0:
+        raise ValueError(f"Invalid block height in mempool.space payload: {height!r}")
+    timestamp = block.get("timestamp")
+    if not _is_non_bool_int(timestamp):
+        raise ValueError(f"Invalid block timestamp in mempool.space payload: {timestamp!r}")
+    tx_count = block.get("tx_count")
+    if not _is_non_bool_int(tx_count) or tx_count < 0:
+        raise ValueError(f"Invalid block tx_count in mempool.space payload: {tx_count!r}")
+    return block
 
 
 def _blocks_to_arrow(blocks: list[dict[str, Any]], ingested_at: datetime) -> pa.Table:
@@ -93,7 +92,10 @@ def _blocks_to_arrow(blocks: list[dict[str, Any]], ingested_at: datetime) -> pa.
                 type=pa.float64(),
             ),
             "merkle_root": pa.array(
-                [str(b["merkle_root"]) if b.get("merkle_root") is not None else None for b in blocks],
+                [
+                    str(b["merkle_root"]) if b.get("merkle_root") is not None else None
+                    for b in blocks
+                ],
                 type=pa.string(),
             ),
             "tx_count": pa.array([int(b["tx_count"]) for b in blocks], type=pa.int64()),
@@ -107,18 +109,13 @@ def _blocks_to_arrow(blocks: list[dict[str, Any]], ingested_at: datetime) -> pa.
             ),
             "previousblockhash": pa.array(
                 [
-                    str(b["previousblockhash"])
-                    if b.get("previousblockhash") is not None
-                    else None
+                    str(b["previousblockhash"]) if b.get("previousblockhash") is not None else None
                     for b in blocks
                 ],
                 type=pa.string(),
             ),
             "mediantime": pa.array(
-                [
-                    int(b["mediantime"]) if b.get("mediantime") is not None else None
-                    for b in blocks
-                ],
+                [int(b["mediantime"]) if b.get("mediantime") is not None else None for b in blocks],
                 type=pa.int64(),
             ),
             "stale": pa.array(
@@ -127,9 +124,7 @@ def _blocks_to_arrow(blocks: list[dict[str, Any]], ingested_at: datetime) -> pa.
             ),
             "extras_json": pa.array(
                 [
-                    json.dumps(b["extras"], sort_keys=True)
-                    if b.get("extras") is not None
-                    else None
+                    json.dumps(b["extras"], sort_keys=True) if b.get("extras") is not None else None
                     for b in blocks
                 ],
                 type=pa.string(),
@@ -147,134 +142,92 @@ class MempoolSpaceConnector:
 
     def __init__(
         self,
+        checkpoint_blocks: int = 300,
         max_retries: int = 3,
         backoff_seconds: float = 1.0,
+        rate_limit_delays: Sequence[float] = DEFAULT_RATE_LIMIT_DELAYS,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
+        if checkpoint_blocks < 1:
+            raise ValueError(f"checkpoint_blocks must be >= 1, got {checkpoint_blocks}")
+        self.checkpoint_blocks = checkpoint_blocks
         self.max_retries = max_retries
         self.backoff_seconds = backoff_seconds
+        self.rate_limit_delays = rate_limit_delays
+        self.sleep_fn = sleep_fn
 
     def _get_json(self, client: httpx.Client, url: str) -> Any:
-        max_attempts = max(1, self.max_retries + 1)
+        return get_json_with_retry(
+            client,
+            url,
+            source=self.name,
+            rate_limit_delays=self.rate_limit_delays,
+            max_retries=self.max_retries,
+            backoff_seconds=self.backoff_seconds,
+            sleep_fn=self.sleep_fn,
+        )
 
-        for attempt in range(1, max_attempts + 1):
-            try:
-                response = client.get(url)
-                response.raise_for_status()
-                return response.json()
-            except httpx.HTTPStatusError as exc:
-                status = exc.response.status_code
-                body_snippet = exc.response.text[:300]
-                retryable = status == 429 or status >= 500
-                if retryable and attempt < max_attempts:
-                    retry_after = _parse_retry_after(exc.response.headers.get("Retry-After"))
-                    delay = max(retry_after, self.backoff_seconds * (2 ** (attempt - 1)))
-                    logger.warning(
-                        "mempool_space transient HTTP error, retrying: url=%s "
-                        "attempt=%d/%d status=%s delay=%.2fs body=%r",
-                        url,
-                        attempt,
-                        max_attempts,
-                        status,
-                        delay,
-                        body_snippet,
-                    )
-                    if delay > 0:
-                        time.sleep(delay)
-                    continue
-                logger.error(
-                    "mempool_space fetch failed: url=%s status=%s body=%r",
-                    url,
-                    status,
-                    body_snippet,
-                )
-                raise
-            except (httpx.RequestError, ValueError) as exc:
-                if attempt < max_attempts:
-                    delay = self.backoff_seconds * (2 ** (attempt - 1))
-                    logger.warning(
-                        "mempool_space request error, retrying: url=%s attempt=%d/%d error=%s",
-                        url,
-                        attempt,
-                        max_attempts,
-                        exc,
-                    )
-                    if delay > 0:
-                        time.sleep(delay)
-                    continue
-                logger.error("mempool_space fetch failed: url=%s error=%s", url, exc)
-                raise
-
-        raise RuntimeError(f"Unreachable retry loop termination for {url}")
-
-    def _fetch_blocks(
+    def _lookup_block_at_timestamp(
         self,
         client: httpx.Client,
-        base_url: str,
-        start_ts_sec: int | None,
-        last_block_height: int | None,
-        request_delay_seconds: float,
-    ) -> list[dict[str, Any]]:
-        base = base_url.rstrip("/")
-        tip_raw = self._get_json(client, f"{base}/api/blocks/tip/height")
-        if not isinstance(tip_raw, int):
+        base: str,
+        ts_sec: int,
+    ) -> tuple[int, dict[str, Any]]:
+        payload = self._get_json(client, f"{base}/api/v1/mining/blocks/timestamp/{ts_sec}")
+        if not isinstance(payload, dict):
             raise TypeError(
-                f"Expected int tip height from mempool.space, got {type(tip_raw).__name__}"
+                f"Expected dict from mempool.space timestamp lookup, got {type(payload).__name__}"
             )
+        height = payload.get("height")
+        if not _is_non_bool_int(height) or height < 0:
+            raise ValueError(f"Invalid block height from mempool.space: {height!r}")
+        return int(height), payload
 
-        cursor_height = tip_raw
-        collected: list[dict[str, Any]] = []
-        seen_heights: set[int] = set()
+    def _resolve_end_height(
+        self,
+        client: httpx.Client,
+        base: str,
+        cutoff_sec: int,
+        lag_minutes: int,
+    ) -> int:
+        if lag_minutes > 0:
+            height, _ = self._lookup_block_at_timestamp(client, base, cutoff_sec)
+            return height
 
-        while cursor_height >= 0:
-            if last_block_height is not None and cursor_height <= last_block_height:
-                break
+        response = get_with_retry(
+            client,
+            f"{base}/api/blocks/tip/height",
+            source=self.name,
+            rate_limit_delays=self.rate_limit_delays,
+            max_retries=self.max_retries,
+            backoff_seconds=self.backoff_seconds,
+            sleep_fn=self.sleep_fn,
+        )
+        text = response.text.strip()
+        try:
+            height = int(text)
+        except ValueError as exc:
+            raise ValueError(
+                f"Expected integer tip height from mempool.space, got {text!r}"
+            ) from exc
+        if height < 0:
+            raise ValueError(f"Expected non-negative tip height from mempool.space, got {height}")
+        return height
 
-            batch = self._get_json(client, f"{base}/api/v1/blocks/{cursor_height}")
-            if not isinstance(batch, list):
-                raise TypeError(
-                    f"Expected list payload from mempool.space blocks, got {type(batch).__name__}"
-                )
-            if not batch:
-                break
-
-            reached_stop = False
-            min_height = cursor_height
-
-            for block in batch:
-                height = int(block["height"])
-                min_height = min(min_height, height)
-                if height in seen_heights:
-                    continue
-                seen_heights.add(height)
-
-                if last_block_height is not None and height <= last_block_height:
-                    reached_stop = True
-                    continue
-
-                block_ts_sec = int(block["timestamp"])
-                if (
-                    start_ts_sec is not None
-                    and block_ts_sec < start_ts_sec - _BLOCK_TIMESTAMP_JITTER_SEC
-                ):
-                    reached_stop = True
-                    continue
-
-                if start_ts_sec is None or block_ts_sec >= start_ts_sec:
-                    collected.append(block)
-
-            if reached_stop or min_height <= 0:
-                break
-
-            next_cursor = min_height - 1
-            if next_cursor >= cursor_height:
-                break
-            cursor_height = next_cursor
-
-            if request_delay_seconds > 0:
-                time.sleep(request_delay_seconds)
-
-        collected.sort(key=lambda b: int(b["height"]))
-        return collected
+    def _resolve_start_height(
+        self,
+        client: httpx.Client,
+        base: str,
+        start_dt: datetime,
+    ) -> int:
+        height, payload = self._lookup_block_at_timestamp(client, base, int(start_dt.timestamp()))
+        ts_raw = payload.get("timestamp")
+        if not isinstance(ts_raw, str) or not ts_raw.strip():
+            raise ValueError(f"Invalid block timestamp from mempool.space: {ts_raw!r}")
+        block_dt = datetime.fromisoformat(ts_raw.strip())
+        if block_dt.tzinfo is None:
+            block_dt = block_dt.replace(tzinfo=UTC)
+        return height if block_dt >= start_dt else height + 1
 
     def run(
         self,
@@ -288,20 +241,36 @@ class MempoolSpaceConnector:
         prev_state = state.get_json(self.name) or {}
         last_block_height = prev_state.get("last_block_height")
         if last_block_height is not None:
+            if not _is_non_bool_int(last_block_height) or last_block_height < 0:
+                raise ValueError(f"Invalid last_block_height in state: {last_block_height!r}")
             last_block_height = int(last_block_height)
-            start_ts_sec = None
-        else:
-            start_ts_sec = int(now.timestamp()) - settings.mempool_initial_lookback_hours * 3600
 
-        blocks = self._fetch_blocks(
-            client=client,
-            base_url=settings.mempool_base_url,
-            start_ts_sec=start_ts_sec,
-            last_block_height=last_block_height,
-            request_delay_seconds=settings.mempool_request_delay_seconds,
+        cutoff_dt = now - timedelta(minutes=settings.ingestion_lag_minutes)
+        cutoff_sec = int(cutoff_dt.timestamp())
+        start_dt = settings.backfill_start_utc()
+        if cutoff_sec < 0 or (last_block_height is None and start_dt > cutoff_dt):
+            logger.info(
+                "mempool_space empty target window (lagged cutoff precedes start); skipping"
+            )
+            return IngestionResult(
+                source=self.name,
+                status="skipped",
+                records_written=0,
+                files_written=[],
+                details={"last_block_height": last_block_height},
+            )
+
+        base = settings.mempool_base_url.rstrip("/")
+        end_height = self._resolve_end_height(
+            client, base, cutoff_sec, settings.ingestion_lag_minutes
+        )
+        start_height = (
+            last_block_height + 1
+            if last_block_height is not None
+            else self._resolve_start_height(client, base, start_dt)
         )
 
-        if not blocks:
+        if start_height > end_height:
             logger.info("mempool_space already caught up (no new blocks)")
             return IngestionResult(
                 source=self.name,
@@ -311,39 +280,82 @@ class MempoolSpaceConnector:
                 details={"last_block_height": last_block_height},
             )
 
-        grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for block in blocks:
-            ts_sec = int(block["timestamp"])
-            date_str = datetime.fromtimestamp(ts_sec, tz=UTC).strftime("%Y-%m-%d")
-            grouped[date_str].append(block)
-
+        page_span = min(14, self.checkpoint_blocks - 1)
+        next_height = start_height
+        buffer: list[dict[str, Any]] = []
         written_files: list[str] = []
-        for date_str, day_blocks in sorted(grouped.items()):
-            first_height = int(day_blocks[0]["height"])
-            last_height = int(day_blocks[-1]["height"])
-            rel_path = f"mempool_space/date={date_str}/blocks_{first_height}_{last_height}.parquet"
-            table = _blocks_to_arrow(day_blocks, ingested_at=now)
-            written_files.append(storage.write_parquet(rel_path, table))
+        total_records = 0
 
-        new_last_height = max(int(b["height"]) for b in blocks)
-        state.put_json(
-            self.name,
-            {
-                "last_block_height": new_last_height,
-                "updated_at": now.isoformat(),
-            },
-        )
+        def _flush_buffer() -> None:
+            nonlocal buffer, total_records
+            if not buffer:
+                return
+            grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for block in buffer:
+                ts_sec = int(block["timestamp"])
+                date_str = datetime.fromtimestamp(ts_sec, tz=UTC).strftime("%Y-%m-%d")
+                grouped[date_str].append(block)
+
+            for date_str, day_blocks in sorted(grouped.items()):
+                first_h = int(day_blocks[0]["height"])
+                last_h = int(day_blocks[-1]["height"])
+                rel_path = f"mempool_space/date={date_str}/blocks_{first_h}_{last_h}.parquet"
+                table = _blocks_to_arrow(day_blocks, ingested_at=now)
+                written_files.append(storage.write_parquet(rel_path, table))
+
+            max_h = max(int(b["height"]) for b in buffer)
+            state.put_json(
+                self.name,
+                {
+                    "last_block_height": max_h,
+                    "updated_at": now.isoformat(),
+                },
+            )
+            total_records += len(buffer)
+            buffer = []
+
+        while next_height <= end_height:
+            page_top = min(end_height, next_height + page_span)
+            batch = self._get_json(client, f"{base}/api/v1/blocks/{page_top}")
+            if not isinstance(batch, list):
+                raise TypeError(
+                    f"Expected list payload from mempool.space blocks, got {type(batch).__name__}"
+                )
+
+            by_height: dict[int, dict[str, Any]] = {}
+            for raw_block in batch:
+                block = _validate_block(raw_block)
+                height = int(block["height"])
+                if next_height <= height <= page_top and height not in by_height:
+                    by_height[height] = block
+
+            page_blocks = [by_height[h] for h in sorted(by_height)]
+            expected_heights = list(range(next_height, page_top + 1))
+            if [int(b["height"]) for b in page_blocks] != expected_heights:
+                raise ValueError(
+                    f"Incomplete or gapped blocks from mempool.space for "
+                    f"{next_height}..{page_top}: got {[int(b['height']) for b in page_blocks]}"
+                )
+
+            buffer.extend(page_blocks)
+            next_height = page_top + 1
+
+            if len(buffer) >= self.checkpoint_blocks or next_height > end_height:
+                _flush_buffer()
+
+            if next_height <= end_height and settings.mempool_request_delay_seconds > 0:
+                self.sleep_fn(settings.mempool_request_delay_seconds)
 
         logger.info(
             "mempool_space finished: blocks=%d files=%d last_block_height=%d",
-            len(blocks),
+            total_records,
             len(written_files),
-            new_last_height,
+            end_height,
         )
         return IngestionResult(
             source=self.name,
             status="success",
-            records_written=len(blocks),
+            records_written=total_records,
             files_written=written_files,
-            details={"last_block_height": new_last_height},
+            details={"last_block_height": end_height},
         )

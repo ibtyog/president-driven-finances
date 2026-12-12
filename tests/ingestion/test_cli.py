@@ -2,10 +2,11 @@ import os
 import signal
 import threading
 
+import httpx
 import pytest
 
 import ingestion.cli as cli_module
-from ingestion.cli import configure_logging, main, run_loop, run_once
+from ingestion.cli import _build_parser, build_registry, configure_logging, main, run_loop, run_once
 from ingestion.config import IngestionSettings
 from ingestion.sources.base import IngestionResult
 
@@ -127,3 +128,25 @@ def test_cli_loop_sigint_sets_stop_event_without_logging_in_signal_handler(
     assert stop_event.is_set()
     assert ok.calls == 1
     assert "Received signal" in caplog.text
+
+
+def test_cli_registry_and_mempool_source_selection(tmp_path):
+    assert set(build_registry()) == {"truth_social", "binance", "mempool_space"}
+    args = _build_parser().parse_args(["run", "--source", "mempool_space"])
+    assert args.source == "mempool_space"
+
+    settings = IngestionSettings(
+        _env_file=None,
+        storage_uri=str(tmp_path / "bronze"),
+        ingestion_lag_minutes=0,
+    )
+    from ingestion.state import StateStore
+    from ingestion.storage import BronzeStorage
+
+    StateStore(BronzeStorage(settings.storage_uri)).put_json(
+        "mempool_space", {"last_block_height": 10}
+    )
+    with httpx.Client(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, text="10"))
+    ) as client:
+        assert run_once("mempool_space", settings, client=client) == 0

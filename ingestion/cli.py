@@ -176,7 +176,7 @@ def run_loop(
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ingest",
-        description="Pull Truth Social and Binance data into Bronze Parquet.",
+        description="Pull Truth Social, Binance 1m klines, and Mempool.space Bitcoin blocks into Bronze Parquet.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
     for cmd_name, help_text in (
