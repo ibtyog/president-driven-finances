@@ -1,0 +1,51 @@
+version: 2
+
+seeds:
+  - name: asset_metadata
+    config:
+      column_types:
+        asset_id: SMALLINT
+        asset_symbol: VARCHAR
+        trading_pair: VARCHAR
+        asset_name: VARCHAR
+        asset_category: VARCHAR
+        market_cap_tier: VARCHAR
+        launch_year: SMALLINT
+        volatility_profile: VARCHAR
+    columns:
+      - name: asset_id
+        data_tests:
+          - not_null
+          - unique
+      - name: asset_symbol
+        data_tests:
+          - not_null
+          - unique
+          - accepted_values:
+              arguments:
+                values: ["BTC", "ETH", "SOL", "XRP", "TRUMP"]
+      - name: trading_pair
+        data_tests:
+          - not_null
+          - unique
+          - accepted_values:
+              arguments:
+                values: ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "TRUMPUSDT"]
+      - name: asset_category
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["Layer_1", "Payment_Token", "Memecoin"]
+      - name: market_cap_tier
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["Mega_Cap", "Large_Cap", "Small_Mid_Cap"]
+      - name: volatility_profile
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["Low", "Medium", "High"]

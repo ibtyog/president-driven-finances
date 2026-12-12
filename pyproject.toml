@@ -13,7 +13,15 @@ ingestion = [
     "pyarrow>=18.0",
     "pydantic-settings>=2.6",
 ]
-etl = []
+etl = [
+    "duckdb>=1.1",
+    "dbt-core>=1.9",
+    "dbt-duckdb>=1.9",
+    "great-expectations>=1.3",
+    "pandas>=2.2",
+    "pyarrow>=18.0",
+    "pydantic-settings>=2.6",
+]
 ai = []
 
 [dependency-groups]
@@ -24,6 +32,7 @@ dev = [
 
 [project.scripts]
 ingest = "ingestion.cli:main"
+etl = "etl.cli:main"
 
 [build-system]
 requires = ["hatchling"]

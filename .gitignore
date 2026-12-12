@@ -10,3 +10,7 @@ __pycache__/
 dist/
 build/
 .DS_Store
+etl/dbt/target/
+etl/dbt/logs/
+etl/dbt/dbt_packages/
+etl/dbt/.user.yml

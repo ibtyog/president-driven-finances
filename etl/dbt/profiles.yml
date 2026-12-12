@@ -1,0 +1,9 @@
+pdf_dbt:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: "{{ env_var('PDF_DUCKDB_PATH', './data/pdf.duckdb') }}"
+      threads: 4
+      settings:
+        TimeZone: "UTC"

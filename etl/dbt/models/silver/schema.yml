@@ -1,0 +1,163 @@
+version: 2
+
+models:
+  - name: silver_binance_candles
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: ["asset_symbol", "slot_start_utc"]
+    columns:
+      - name: asset_symbol
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('asset_metadata')
+                field: asset_symbol
+      - name: slot_start_utc
+        data_tests:
+          - not_null
+      - name: open_price
+        data_tests:
+          - not_null
+      - name: high_price
+        data_tests:
+          - not_null
+      - name: low_price
+        data_tests:
+          - not_null
+      - name: close_price
+        data_tests:
+          - not_null
+      - name: volume
+        data_tests:
+          - not_null
+      - name: quote_asset_volume
+        data_tests:
+          - not_null
+      - name: number_of_trades
+        data_tests:
+          - not_null
+      - name: candle_count
+        data_tests:
+          - not_null
+      - name: expected_candle_count
+        data_tests:
+          - not_null
+      - name: is_complete_bucket
+        data_tests:
+          - not_null
+
+  - name: silver_truth_social_posts
+    columns:
+      - name: truth_post_id
+        data_tests:
+          - not_null
+          - unique
+      - name: published_at_utc
+        data_tests:
+          - not_null
+      - name: slot_start_utc
+        data_tests:
+          - not_null
+      - name: content_clean
+        data_tests:
+          - not_null
+      - name: post_type
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["Original", "ReTruth"]
+      - name: has_media
+        data_tests:
+          - not_null
+      - name: linked_domain
+        data_tests:
+          - not_null
+      - name: content_format
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["Text_Only", "Media_And_Text", "Media_Only", "URL_Only"]
+      - name: is_first_in_slot
+        data_tests:
+          - not_null
+
+  - name: silver_mempool_blocks
+    columns:
+      - name: block_id
+        data_tests:
+          - not_null
+      - name: height
+        data_tests:
+          - not_null
+          - unique
+      - name: block_timestamp_utc
+        data_tests:
+          - not_null
+      - name: slot_start_utc
+        data_tests:
+          - not_null
+      - name: tx_count
+        data_tests:
+          - not_null
+      - name: is_empty_block
+        data_tests:
+          - not_null
+      - name: size_bytes
+        data_tests:
+          - not_null
+      - name: weight_wu
+        data_tests:
+          - not_null
+      - name: block_utilization_pct
+        data_tests:
+          - not_null
+
+  - name: silver_mempool_buckets
+    columns:
+      - name: slot_start_utc
+        data_tests:
+          - not_null
+          - unique
+      - name: block_count
+        data_tests:
+          - not_null
+      - name: empty_block_count
+        data_tests:
+          - not_null
+      - name: tx_count_sum
+        data_tests:
+          - not_null
+      - name: avg_weight_wu
+        data_tests:
+          - not_null
+      - name: max_weight_wu
+        data_tests:
+          - not_null
+      - name: avg_block_utilization_pct
+        data_tests:
+          - not_null
+      - name: fee_regime
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["Unknown", "Cheap", "Normal", "Elevated", "Spike"]
+      - name: block_utilization_band
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["Unknown", "Under_P25", "Normal_IQR", "Near_Full_Cap"]
+      - name: congestion_level
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["Unknown", "Low", "Moderate", "High", "Critical"]
+      - name: is_settlement_bottleneck
+        data_tests:
+          - not_null
