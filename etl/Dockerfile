@@ -21,4 +21,4 @@ RUN mkdir -p /app/data/dagster
 
 EXPOSE 3000
 
-CMD ["sh", "-c", "mkdir -p \"${DAGSTER_HOME:-/app/data/dagster}\" && exec uv run --no-sync dagster dev -m etl.orchestration -h 0.0.0.0 -p 3000"]
+CMD ["sh", "-c", "HOME_DIR=\"${DAGSTER_HOME:-/app/data/dagster}\" && mkdir -p \"$HOME_DIR\" && if [ ! -f \"$HOME_DIR/dagster.yaml\" ]; then cp /app/etl/orchestration/dagster.yaml \"$HOME_DIR/dagster.yaml\"; fi && exec uv run --no-sync dagster dev -m etl.orchestration -h 0.0.0.0 -p 3000"]
