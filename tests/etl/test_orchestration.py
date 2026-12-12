@@ -1,0 +1,348 @@
+"""Tests for Dagster orchestration assets, jobs, schedule, and failure sensor."""
+
+from __future__ import annotations
+
+import json
+import logging
+import shutil
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import dagster as dg
+import httpx
+from dagster._core.events import DagsterEvent, RunFailureReason
+from dagster._core.storage.dagster_run import DagsterRun, DagsterRunStatus
+from dagster._utils.error import SerializableErrorInfo
+
+from etl.orchestration import defs
+from etl.orchestration.definitions import (
+    bronze_binance,
+    bronze_mempool_space,
+    bronze_truth_social,
+    pipeline_failure_sensor,
+)
+
+
+def _set_orchestration_env(
+    monkeypatch: Any,
+    *,
+    bronze_dir: Path,
+    tmp_path: Path,
+    backfill_start_date: str = "2025-01-18",
+    binance_symbols: str = "BTCUSDT,ETHUSDT,SOLUSDT,XRPUSDT,TRUMPUSDT",
+    alert_webhook_url: str = "",
+) -> dict[str, Path]:
+    paths = {
+        "bronze": bronze_dir,
+        "silver": tmp_path / "silver",
+        "quarantine": tmp_path / "quarantine",
+        "reports": tmp_path / "reports" / "gx",
+        "duckdb": tmp_path / "pdf.duckdb",
+        "dagster_home": tmp_path / "dagster_home",
+    }
+    monkeypatch.setenv("STORAGE_URI", str(paths["bronze"]))
+    monkeypatch.setenv("BRONZE_URI", str(paths["bronze"]))
+    monkeypatch.setenv("SILVER_URI", str(paths["silver"]))
+    monkeypatch.setenv("QUARANTINE_URI", str(paths["quarantine"]))
+    monkeypatch.setenv("GX_REPORTS_DIR", str(paths["reports"]))
+    monkeypatch.setenv("DUCKDB_PATH", str(paths["duckdb"]))
+    monkeypatch.setenv("DAGSTER_HOME", str(paths["dagster_home"]))
+    monkeypatch.setenv("BACKFILL_START_DATE", backfill_start_date)
+    monkeypatch.setenv("INGESTION_LAG_MINUTES", "60")
+    monkeypatch.setenv("BINANCE_INTERVAL", "1m")
+    monkeypatch.setenv("SILVER_CANDLE_INTERVAL", "30m")
+    monkeypatch.setenv("BINANCE_SYMBOLS", binance_symbols)
+    monkeypatch.setenv("MEMPOOL_REQUEST_DELAY_SECONDS", "0")
+    monkeypatch.setenv("DAGSTER_CRON_SCHEDULE", "0 * * * *")
+    monkeypatch.setenv("ALERT_WEBHOOK_URL", alert_webhook_url)
+    return paths
+
+
+def test_definitions_loadable_and_contains_expected_graph() -> None:
+    dg.Definitions.validate_loadable(defs)
+
+    asset_keys = {key.to_user_string() for key in defs.resolve_all_asset_keys()}
+    expected_assets = {
+        "bronze_truth_social",
+        "bronze_binance",
+        "bronze_mempool_space",
+        "bronze_quality_gate",
+        "silver_binance_candles",
+        "silver_truth_social_posts",
+        "silver_mempool_blocks",
+        "silver_mempool_buckets",
+        "quarantine_binance_candles",
+        "quarantine_truth_social_posts",
+        "quarantine_mempool_blocks",
+        "silver_quality_gate",
+    }
+    assert expected_assets.issubset(asset_keys)
+
+    full_job = defs.resolve_job_def("full_pipeline_job")
+    silver_job = defs.resolve_job_def("silver_only_job")
+    assert full_job is not None
+    assert silver_job is not None
+
+    schedule = defs.resolve_schedule_def("pipeline_schedule")
+    assert schedule.cron_schedule == "0 * * * *"
+    assert schedule.execution_timezone == "UTC"
+    assert schedule.job_name == "full_pipeline_job"
+
+    sensor = defs.resolve_sensor_def("pipeline_failure_sensor")
+    assert sensor.name == "pipeline_failure_sensor"
+
+
+def test_silver_only_job_materializes_end_to_end_on_synthetic_bronze(
+    synthetic_bronze_dir: tuple[Path, datetime],
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    import etl.orchestration.definitions as orch_defs
+
+    bronze_dir, fixed_run_at = synthetic_bronze_dir
+    paths = _set_orchestration_env(monkeypatch, bronze_dir=bronze_dir, tmp_path=tmp_path)
+    monkeypatch.setattr(orch_defs, "_utcnow", lambda: fixed_run_at)
+
+    job = defs.resolve_job_def("silver_only_job")
+    result = job.execute_in_process()
+    assert result.success is True
+
+    for name in (
+        "silver_binance_candles.parquet",
+        "silver_truth_social_posts.parquet",
+        "silver_mempool_blocks.parquet",
+        "silver_mempool_buckets.parquet",
+    ):
+        assert (paths["silver"] / name).is_file()
+
+    for name in (
+        "quarantine_binance_candles.parquet",
+        "quarantine_truth_social_posts.parquet",
+        "quarantine_mempool_blocks.parquet",
+    ):
+        assert (paths["quarantine"] / name).is_file()
+
+    latest_json = paths["reports"] / "latest_report.json"
+    latest_html = paths["reports"] / "latest_report.html"
+    assert latest_json.is_file()
+    assert latest_html.is_file()
+
+    payload = json.loads(latest_json.read_text(encoding="utf-8"))
+    assert payload["overall_passed"] is True
+    assert payload["silver"]["passed"] is True
+    assert payload["quarantine_counts"] == {
+        "quarantine_binance_candles": 2,
+        "quarantine_truth_social_posts": 1,
+        "quarantine_mempool_blocks": 2,
+    }
+
+
+def test_bronze_gate_failure_stops_silver_and_writes_failure_report(
+    synthetic_bronze_dir: tuple[Path, datetime],
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    import etl.orchestration.definitions as orch_defs
+
+    bronze_dir, fixed_run_at = synthetic_bronze_dir
+    shutil.rmtree(bronze_dir / "mempool_space")
+    paths = _set_orchestration_env(monkeypatch, bronze_dir=bronze_dir, tmp_path=tmp_path)
+    monkeypatch.setattr(orch_defs, "_utcnow", lambda: fixed_run_at)
+
+    job = defs.resolve_job_def("silver_only_job")
+    result = job.execute_in_process(raise_on_error=False)
+    assert result.success is False
+
+    assert not paths["silver"].exists() or list(paths["silver"].glob("*.parquet")) == []
+
+    latest_json = paths["reports"] / "latest_report.json"
+    assert latest_json.is_file()
+    payload = json.loads(latest_json.read_text(encoding="utf-8"))
+    assert payload["overall_passed"] is False
+    assert payload["bronze"]["passed"] is False
+    assert payload["silver"] is None
+
+
+def test_bronze_assets_materialize_with_mocked_http(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    bronze_dir = tmp_path / "bronze"
+    now = datetime.now(UTC).replace(second=0, microsecond=0)
+    start_date = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+    start_dt = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=UTC)
+    kline_open_ms = int((start_dt + timedelta(hours=1)).timestamp() * 1000)
+    kline_close_ms = kline_open_ms + 59_999
+
+    _set_orchestration_env(
+        monkeypatch,
+        bronze_dir=bronze_dir,
+        tmp_path=tmp_path,
+        backfill_start_date=start_date,
+        binance_symbols="BTCUSDT",
+    )
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "truth_archive.json" in url:
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": "9001",
+                        "created_at": (start_dt + timedelta(hours=2)).isoformat(),
+                        "content": "Synthetic post for Dagster test",
+                        "url": "https://truthsocial.com/@realDonaldTrump/9001",
+                        "media": [],
+                        "replies_count": 1,
+                        "reblogs_count": 2,
+                        "favourites_count": 3,
+                    }
+                ],
+                headers={"ETag": '"test-etag"'},
+            )
+        if "/api/v3/klines" in url:
+            return httpx.Response(
+                200,
+                json=[
+                    [
+                        kline_open_ms,
+                        "100000.00",
+                        "100100.00",
+                        "99900.00",
+                        "100050.00",
+                        "5.00",
+                        kline_close_ms,
+                        "500000.00",
+                        42,
+                        "2.50",
+                        "250000.00",
+                        "0",
+                    ]
+                ],
+            )
+        if "/api/v1/mining/blocks/timestamp/" in url:
+            ts_str = url.rsplit("/", 1)[-1]
+            ts_val = int(ts_str)
+            # Distinguish start_dt lookup vs cutoff lookup by timestamp value.
+            if ts_val <= int(start_dt.timestamp()) + 60:
+                return httpx.Response(
+                    200,
+                    json={"height": 880000, "timestamp": start_dt.isoformat()},
+                )
+            return httpx.Response(
+                200,
+                json={"height": 880001, "timestamp": (now - timedelta(hours=1)).isoformat()},
+            )
+        if "/api/v1/blocks/" in url:
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": f"{880001:064x}",
+                        "height": 880001,
+                        "timestamp": int((start_dt + timedelta(hours=3)).timestamp()),
+                        "tx_count": 2500,
+                        "size": 1_500_000,
+                        "weight": 3_990_000,
+                        "extras": {"medianFee": 2.0, "totalFees": 10_000_000},
+                    },
+                    {
+                        "id": f"{880000:064x}",
+                        "height": 880000,
+                        "timestamp": int((start_dt + timedelta(hours=2)).timestamp()),
+                        "tx_count": 2400,
+                        "size": 1_450_000,
+                        "weight": 3_980_000,
+                        "extras": {"medianFee": 1.5, "totalFees": 8_000_000},
+                    },
+                ],
+            )
+        return httpx.Response(404, json={"error": f"unhandled URL {url}"})
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    try:
+        result = dg.materialize(
+            [bronze_truth_social, bronze_binance, bronze_mempool_space],
+            resources={"http_client": client},
+        )
+    finally:
+        client.close()
+
+    assert result.success is True
+    assert list((bronze_dir / "truth_social").rglob("*.parquet"))
+    assert list((bronze_dir / "binance").rglob("*.parquet"))
+    assert list((bronze_dir / "mempool_space").rglob("*.parquet"))
+
+    for node_name, expected_min_records in (
+        ("bronze_truth_social", 1),
+        ("bronze_binance", 1),
+        ("bronze_mempool_space", 2),
+    ):
+        mats = result.asset_materializations_for_node(node_name)
+        assert len(mats) == 1
+        meta = mats[0].metadata
+        assert meta["status"].value == "success"
+        assert meta["records_written"].value >= expected_min_records
+        assert len(meta["files_written"].value) >= 1
+
+
+def test_failure_sensor_posts_webhook_and_swallows_delivery_errors(
+    tmp_path: Path,
+    monkeypatch: Any,
+    caplog: Any,
+) -> None:
+    _set_orchestration_env(
+        monkeypatch,
+        bronze_dir=tmp_path / "bronze",
+        tmp_path=tmp_path,
+        alert_webhook_url="https://alerts.example.test/webhook",
+    )
+
+    posted: list[tuple[str, dict[str, Any]]] = []
+
+    def _ok_post(url: str, *, json: dict[str, Any], timeout: float) -> httpx.Response:
+        posted.append((url, json))
+        return httpx.Response(200, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "post", _ok_post)
+
+    with dg.instance_for_test() as instance:
+        run = DagsterRun(
+            job_name="full_pipeline_job",
+            run_id="run-failure-001",
+            status=DagsterRunStatus.FAILURE,
+        )
+        event = DagsterEvent.job_failure(
+            "full_pipeline_job",
+            "bronze_quality_gate failed",
+            RunFailureReason.STEP_FAILURE,
+            error_info=SerializableErrorInfo(
+                "dagster._core.errors.Failure: missing mempool_space",
+                [],
+                "Failure",
+            ),
+        )
+        ctx = dg.build_run_status_sensor_context(
+            sensor_name="pipeline_failure_sensor",
+            dagster_event=event,
+            dagster_instance=instance,
+            dagster_run=run,
+        )
+
+        with caplog.at_level(logging.CRITICAL):
+            pipeline_failure_sensor(ctx)
+
+        assert len(posted) == 1
+        url, payload = posted[0]
+        assert url == "https://alerts.example.test/webhook"
+        assert payload["job_name"] == "full_pipeline_job"
+        assert payload["run_id"] == "run-failure-001"
+        assert "mempool_space" in payload["error"]
+
+        def _failing_post(url: str, *, json: dict[str, Any], timeout: float) -> httpx.Response:
+            raise httpx.ConnectError("connection refused", request=httpx.Request("POST", url))
+
+        monkeypatch.setattr(httpx, "post", _failing_post)
+        pipeline_failure_sensor(ctx)
