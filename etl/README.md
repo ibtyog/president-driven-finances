@@ -14,7 +14,7 @@ Silver transformations (`dbt-duckdb`), quarantine routing, and Great Expectation
 ## CLI Usage
 
 ```bash
-uv sync --extra ingestion --extra etl
+uv sync --extra ingestion --extra etl --extra orchestration
 
 # Run the full Bronze gate -> dbt Silver transform -> Silver gate -> GX report pipeline
 uv run etl run
@@ -29,6 +29,25 @@ uv run etl validate --stage silver
 uv run etl validate --stage all --allow-missing-sources
 ```
 
+## Dagster Orchestration (`etl/orchestration/`)
+
+`etl.orchestration` defines the end-to-end asset graph, jobs, schedule, and failure sensor:
+
+- **`full_pipeline_job`** — ingests Bronze sources (`bronze_truth_social`, `bronze_binance`, `bronze_mempool_space`) → `bronze_quality_gate` → `silver_dbt_models` (Silver & Quarantine tables) → `silver_quality_gate`.
+- **`silver_only_job`** — re-runs `bronze_quality_gate` → `silver_dbt_models` → `silver_quality_gate` against existing Bronze data.
+- **`pipeline_schedule`** — schedules `full_pipeline_job` using `DAGSTER_CRON_SCHEDULE` (UTC).
+- **`pipeline_failure_sensor`** — enabled by default; logs a `CRITICAL` error and sends a JSON `POST` (`job_name`, `run_id`, `error`) to `ALERT_WEBHOOK_URL` if configured.
+
+```bash
+# Start local Dagster UI & daemon at http://127.0.0.1:3000
+uv run dagster dev -m etl.orchestration
+
+# Or run Dagster in Docker (UI at http://localhost:3000)
+docker compose up -d --build dagster
+```
+
+> **Concurrency warning:** Do not run the `dagster` service and the standalone `ingestion` service concurrently against the same `./data/bronze` directory, because `full_pipeline_job` already executes Bronze ingestion. Note also that Dagster requires `DAGSTER_HOME` to be an absolute path when set locally (or left unset for a temporary instance).
+
 ## Environment Settings
 
 - `BRONZE_URI=./data/bronze` — Bronze Parquet root (falls back to `STORAGE_URI` when unset or blank).
@@ -38,3 +57,7 @@ uv run etl validate --stage all --allow-missing-sources
 - `DUCKDB_PATH=./data/pdf.duckdb` — DuckDB catalog file holding views over the Parquet outputs and `asset_metadata` seed.
 - `SILVER_CANDLE_INTERVAL=30m` — Target Silver candle bucket size (`1m`, `5m`, `15m`, `30m`, `1h`, `4h`, `1d`), evenly divisible by `BINANCE_INTERVAL`.
 - `BACKFILL_START_DATE=2025-01-18`, `INGESTION_LAG_MINUTES=60`, `BINANCE_INTERVAL=1m` — Shared windowing and source interval settings.
+- `DAGSTER_HOME=/app/data/dagster` — Dagster instance directory (must be an absolute path when set; defaults to `/app/data/dagster` in Docker).
+- `DAGSTER_CRON_SCHEDULE=0 * * * *` — UTC cron expression for `pipeline_schedule` (`full_pipeline_job`).
+- `ALERT_WEBHOOK_URL=` — Optional webhook URL receiving a JSON `POST` payload from `pipeline_failure_sensor` when a run fails.
+- `ALLOW_MISSING_SOURCES=false` — When `true`, allows missing Bronze sources in `bronze_quality_gate` and `silver_quality_gate`.

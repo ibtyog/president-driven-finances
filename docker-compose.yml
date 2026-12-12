@@ -12,3 +12,26 @@ services:
     volumes:
       - ./data:/app/data
     restart: unless-stopped
+
+  # Do not run `dagster` and standalone `ingestion` concurrently against the same ./data/bronze:
+  # `dagster` already orchestrates Bronze ingestion via full_pipeline_job.
+  dagster:
+    build:
+      context: .
+      dockerfile: etl/Dockerfile
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "3000:3000"
+    environment:
+      DAGSTER_HOME: /app/data/dagster
+      STORAGE_URI: /app/data/bronze
+      BRONZE_URI: /app/data/bronze
+      SILVER_URI: /app/data/silver
+      QUARANTINE_URI: /app/data/quarantine
+      GX_REPORTS_DIR: /app/data/reports/gx
+      DUCKDB_PATH: /app/data/pdf.duckdb
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
