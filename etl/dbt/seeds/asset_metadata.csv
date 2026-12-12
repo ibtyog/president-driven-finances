@@ -1,0 +1,6 @@
+asset_id,asset_symbol,trading_pair,asset_name,asset_category,market_cap_tier,launch_year,volatility_profile
+1,BTC,BTCUSDT,Bitcoin,Layer_1,Mega_Cap,2009,Low
+2,ETH,ETHUSDT,Ethereum,Layer_1,Mega_Cap,2015,Medium
+3,SOL,SOLUSDT,Solana,Layer_1,Large_Cap,2020,Medium
+4,XRP,XRPUSDT,XRP,Payment_Token,Large_Cap,2012,Medium
+5,TRUMP,TRUMPUSDT,Official Trump,Memecoin,Small_Mid_Cap,2025,High

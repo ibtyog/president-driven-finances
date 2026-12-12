@@ -1,0 +1,45 @@
+name: "pdf_dbt"
+version: "0.1.0"
+config-version: 2
+
+profile: "pdf_dbt"
+
+model-paths: ["models"]
+test-paths: ["tests"]
+seed-paths: ["seeds"]
+macro-paths: ["macros"]
+
+clean-targets:
+  - "target"
+  - "dbt_packages"
+
+vars:
+  bronze_uri: "./data/bronze"
+  silver_uri: "./data/silver"
+  quarantine_uri: "./data/quarantine"
+  binance_interval: "1m"
+  silver_candle_interval: "30m"
+  bronze_interval_ms: 60000
+  silver_interval_ms: 1800000
+  expected_candles_per_bucket: 30
+  backfill_start_utc: "2025-01-18T00:00:00+00:00"
+  upper_cutoff_utc: "2099-01-01T00:00:00+00:00"
+  has_binance: true
+  has_truth_social: true
+  has_mempool: true
+  mempool_fee_p25: 1.0
+  mempool_fee_p75: 2.0
+  mempool_fee_p95: 4.0
+  mempool_weight_p25: 3993039
+  mempool_weight_p75: 3994080
+
+models:
+  pdf_dbt:
+    staging:
+      +materialized: view
+    quarantine:
+      +materialized: external
+      +format: parquet
+    silver:
+      +materialized: external
+      +format: parquet
