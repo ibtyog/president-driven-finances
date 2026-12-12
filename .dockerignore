@@ -1,0 +1,16 @@
+.git/
+.venv/
+.env
+.superpowers/
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+*.py[cod]
+data/
+docs/
+tests/
+etl/dbt/target/
+etl/dbt/logs/
+etl/dbt/dbt_packages/
+etl/dbt/.user.yml
+.DS_Store
