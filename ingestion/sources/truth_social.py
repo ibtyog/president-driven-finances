@@ -1,9 +1,11 @@
-"""Truth Social CNN archive connector writing immutable Bronze Parquet snapshots."""
+"""Truth Social CNN archive connector writing immutable Bronze Parquet partitions."""
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+import time
+from collections import defaultdict
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -11,6 +13,7 @@ import httpx
 import pyarrow as pa
 
 from ingestion.config import IngestionSettings
+from ingestion.http import DEFAULT_RATE_LIMIT_DELAYS, get_with_retry
 from ingestion.sources.base import IngestionResult
 from ingestion.state import StateStore
 from ingestion.storage import BronzeStorage
@@ -31,6 +34,32 @@ TRUTH_SOCIAL_ARROW_SCHEMA = pa.schema(
         pa.field("source_etag", pa.string(), nullable=True),
     ]
 )
+
+
+def _parse_archive_rows(payload: object) -> list[tuple[int, datetime, dict[str, Any]]]:
+    """Validate the archive JSON list and parse each post's integer ID and UTC timestamp."""
+    if not isinstance(payload, list):
+        raise TypeError(
+            f"Expected JSON list from truth_social archive, got {type(payload).__name__}"
+        )
+    parsed: list[tuple[int, datetime, dict[str, Any]]] = []
+    for row in payload:
+        if not isinstance(row, dict) or row.get("id") is None:
+            raise ValueError("Truth Social archive item must be an object with non-null 'id'")
+        raw_id = str(row["id"]).strip()
+        if not raw_id:
+            raise ValueError("Truth Social archive item 'id' must not be empty")
+        post_id = int(raw_id)
+        created_at = row.get("created_at")
+        if not isinstance(created_at, str) or not created_at.strip():
+            raise ValueError(f"Truth Social post {post_id} missing valid 'created_at'")
+        created_dt = datetime.fromisoformat(created_at)
+        if created_dt.tzinfo is None:
+            created_dt = created_dt.replace(tzinfo=UTC)
+        else:
+            created_dt = created_dt.astimezone(UTC)
+        parsed.append((post_id, created_dt, row))
+    return parsed
 
 
 def _records_to_arrow(
@@ -79,9 +108,21 @@ def _records_to_arrow(
 
 
 class TruthSocialConnector:
-    """Fetches the CNN Truth Social archive conditionally and writes Parquet snapshots."""
+    """Fetches the CNN Truth Social archive conditionally and writes date-partitioned Parquet."""
 
     name = "truth_social"
+
+    def __init__(
+        self,
+        max_retries: int = 3,
+        backoff_seconds: float = 1.0,
+        rate_limit_delays: Sequence[float] = DEFAULT_RATE_LIMIT_DELAYS,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.max_retries = max_retries
+        self.backoff_seconds = backoff_seconds
+        self.rate_limit_delays = rate_limit_delays
+        self.sleep_fn = sleep_fn
 
     def run(
         self,
@@ -100,44 +141,59 @@ class TruthSocialConnector:
         if prev_state.get("last_modified"):
             headers["If-Modified-Since"] = str(prev_state["last_modified"])
 
-        try:
-            response = client.get(settings.truth_social_url, headers=headers)
-            if response.status_code == 304:
-                logger.info("truth_social unchanged (HTTP 304 Not Modified), skipping snapshot")
-                return IngestionResult(
-                    source=self.name,
-                    status="skipped",
-                    records_written=0,
-                    files_written=[],
-                    details={"status_code": 304},
-                )
-            response.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            body_snippet = exc.response.text[:300]
-            logger.error(
-                "truth_social fetch failed: url=%s status=%s body=%r",
-                settings.truth_social_url,
-                exc.response.status_code,
-                body_snippet,
+        response = get_with_retry(
+            client,
+            settings.truth_social_url,
+            source=self.name,
+            headers=headers,
+            allow_statuses=(304,),
+            rate_limit_delays=self.rate_limit_delays,
+            max_retries=self.max_retries,
+            backoff_seconds=self.backoff_seconds,
+            sleep_fn=self.sleep_fn,
+        )
+        if response.status_code == 304:
+            logger.info("truth_social unchanged (HTTP 304 Not Modified), skipping snapshot")
+            return IngestionResult(
+                source=self.name,
+                status="skipped",
+                records_written=0,
+                files_written=[],
+                details={"status_code": 304},
             )
-            raise
-        except httpx.RequestError as exc:
-            logger.error(
-                "truth_social transport error: url=%s error=%s",
-                settings.truth_social_url,
-                exc,
-            )
-            raise
 
         try:
             payload = response.json()
-            if not isinstance(payload, list):
-                raise TypeError(
-                    f"Expected JSON list from truth_social archive, got {type(payload).__name__}"
-                )
+            parsed = _parse_archive_rows(payload)
             etag = response.headers.get("ETag")
             last_modified = response.headers.get("Last-Modified")
-            table = _records_to_arrow(payload, ingested_at=now, source_etag=etag)
+
+            prev_last_id = prev_state.get("last_post_id")
+            if prev_last_id is not None:
+                prev_last_id_int = int(prev_last_id)
+                matching = [item for item in parsed if item[0] > prev_last_id_int]
+            else:
+                backfill_start = settings.backfill_start_utc()
+                matching = [item for item in parsed if item[1] >= backfill_start]
+
+            matching.sort(key=lambda item: item[0])
+            grouped: dict[str, list[tuple[int, datetime, dict[str, Any]]]] = defaultdict(list)
+            for item in matching:
+                date_str = item[1].strftime("%Y-%m-%d")
+                grouped[date_str].append(item)
+
+            tables_to_write: list[tuple[str, pa.Table]] = []
+            for date_str in sorted(grouped):
+                day_items = grouped[date_str]
+                first_id = day_items[0][0]
+                last_id = day_items[-1][0]
+                rel_path = f"truth_social/date={date_str}/posts_{first_id}_{last_id}.parquet"
+                table = _records_to_arrow(
+                    [item[2] for item in day_items],
+                    ingested_at=now,
+                    source_etag=etag,
+                )
+                tables_to_write.append((rel_path, table))
         except Exception as exc:
             logger.error(
                 "truth_social payload parsing/conversion failed: url=%s error=%s",
@@ -146,15 +202,37 @@ class TruthSocialConnector:
             )
             raise
 
-        rel_path = (
-            f"truth_social/snapshot_date={now.strftime('%Y-%m-%d')}/"
-            f"snapshot_{now.strftime('%Y%m%dT%H%M%SZ')}.parquet"
-        )
-        written_path = storage.write_parquet(rel_path, table)
+        if not matching:
+            new_state: dict[str, Any] = {
+                "last_ingested_at": now.isoformat(),
+                "record_count": 0,
+            }
+            if prev_last_id is not None:
+                new_state["last_post_id"] = str(prev_last_id)
+            elif parsed:
+                new_state["last_post_id"] = str(max(item[0] for item in parsed))
+            if etag:
+                new_state["etag"] = etag
+            if last_modified:
+                new_state["last_modified"] = last_modified
+            state.put_json(self.name, new_state)
+            logger.info("truth_social had no new posts since watermark, skipping write")
+            return IngestionResult(
+                source=self.name,
+                status="skipped",
+                records_written=0,
+                files_written=[],
+                details={"etag": etag, "last_modified": last_modified},
+            )
 
-        new_state: dict[str, Any] = {
+        written_files = [
+            storage.write_parquet(rel_path, table) for rel_path, table in tables_to_write
+        ]
+
+        new_state = {
+            "last_post_id": str(matching[-1][0]),
             "last_ingested_at": now.isoformat(),
-            "record_count": len(payload),
+            "record_count": len(matching),
         }
         if etag:
             new_state["etag"] = etag
@@ -162,11 +240,15 @@ class TruthSocialConnector:
             new_state["last_modified"] = last_modified
         state.put_json(self.name, new_state)
 
-        logger.info("truth_social wrote %d records to %s", len(payload), written_path)
+        logger.info(
+            "truth_social wrote %d records across %d files",
+            len(matching),
+            len(written_files),
+        )
         return IngestionResult(
             source=self.name,
             status="success",
-            records_written=len(payload),
-            files_written=[written_path],
+            records_written=len(matching),
+            files_written=written_files,
             details={"etag": etag, "last_modified": last_modified},
         )

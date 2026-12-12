@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 import httpx
 import pyarrow.parquet as pq
@@ -35,20 +35,53 @@ SAMPLE_POSTS = [
 
 def test_truth_social_writes_parquet_with_nulls_and_skips_304(tmp_path):
     calls: list[dict[str, str]] = []
+    mode = "initial"
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(dict(request.headers))
-        if request.headers.get("if-none-match") == '"etag-1"':
+        if mode == "initial":
+            return httpx.Response(
+                200,
+                json=SAMPLE_POSTS,
+                headers={"ETag": '"etag-1"', "Last-Modified": "Wed, 18 Nov 2026 05:01:49 GMT"},
+            )
+        if mode == "not_modified":
+            assert request.headers.get("if-none-match") == '"etag-1"'
+            assert request.headers.get("if-modified-since") == "Wed, 18 Nov 2026 05:01:49 GMT"
             return httpx.Response(304)
+        if mode == "engagement_only":
+            updated_posts = [
+                {**SAMPLE_POSTS[0], "favourites_count": 7000},
+                SAMPLE_POSTS[1],
+            ]
+            return httpx.Response(
+                200,
+                json=updated_posts,
+                headers={"ETag": '"etag-2"', "Last-Modified": "Wed, 18 Nov 2026 06:00:00 GMT"},
+            )
+        new_post = {
+            "id": "117634741427255999",
+            "created_at": "2026-11-19T02:00:00.000Z",
+            "content": "New post",
+            "url": "https://truthsocial.com/@realDonaldTrump/117634741427255999",
+            "media": [],
+            "replies_count": None,
+            "reblogs_count": None,
+            "favourites_count": None,
+        }
         return httpx.Response(
             200,
-            json=SAMPLE_POSTS,
-            headers={"ETag": '"etag-1"', "Last-Modified": "Wed, 18 Nov 2026 05:01:49 GMT"},
+            json=[new_post, *SAMPLE_POSTS],
+            headers={"ETag": '"etag-3"', "Last-Modified": "Thu, 19 Nov 2026 02:05:00 GMT"},
         )
 
     storage = BronzeStorage(str(tmp_path / "bronze"))
     state = StateStore(storage)
-    settings = IngestionSettings(_env_file=None, storage_uri=str(tmp_path / "bronze"))
+    settings = IngestionSettings(
+        _env_file=None,
+        storage_uri=str(tmp_path / "bronze"),
+        backfill_start_date=date(2025, 1, 18),
+    )
     connector = TruthSocialConnector()
 
     def fixed_now() -> datetime:
@@ -56,25 +89,54 @@ def test_truth_social_writes_parquet_with_nulls_and_skips_304(tmp_path):
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         res1 = connector.run(storage, state, settings, client, now_fn=fixed_now)
+        mode = "not_modified"
         res2 = connector.run(storage, state, settings, client, now_fn=fixed_now)
+        mode = "engagement_only"
+        res3 = connector.run(storage, state, settings, client, now_fn=fixed_now)
+        saved_after_3 = state.get_json("truth_social")
+        mode = "new_post"
+        res4 = connector.run(storage, state, settings, client, now_fn=fixed_now)
 
     assert res1.status == "success"
-    assert res1.records_written == 2
+    assert res1.records_written == 1
     assert len(res1.files_written) == 1
     assert (
-        "truth_social/snapshot_date=2026-11-18/snapshot_20261118T070000Z.parquet"
+        "truth_social/date=2026-11-18/posts_117634741427255539_117634741427255539.parquet"
         in res1.files_written[0]
     )
 
-    table = pq.read_table(res1.files_written[0])
-    assert table.column("replies_count").to_pylist() == [586, None]
-    assert table.column("media").to_pylist() == [["https://example.com/a.jpg"], []]
-    assert table.column("source_etag").to_pylist() == ['"etag-1"', '"etag-1"']
+    table1 = pq.read_table(res1.files_written[0])
+    assert table1.column("id").to_pylist() == ["117634741427255539"]
+    assert table1.column("replies_count").to_pylist() == [586]
+    assert table1.column("media").to_pylist() == [["https://example.com/a.jpg"]]
+    assert table1.column("source_etag").to_pylist() == ['"etag-1"']
 
     assert res2.status == "skipped"
     assert res2.records_written == 0
     assert calls[1].get("if-none-match") == '"etag-1"'
     assert calls[1].get("if-modified-since") == "Wed, 18 Nov 2026 05:01:49 GMT"
+
+    assert res3.status == "skipped"
+    assert res3.records_written == 0
+    assert res3.files_written == []
+    assert saved_after_3["etag"] == '"etag-2"'
+    assert saved_after_3["last_modified"] == "Wed, 18 Nov 2026 06:00:00 GMT"
+    assert saved_after_3["last_post_id"] == "117634741427255539"
+    assert calls[3].get("if-none-match") == '"etag-2"'
+
+    assert res4.status == "success"
+    assert res4.records_written == 1
+    assert len(res4.files_written) == 1
+    assert (
+        "truth_social/date=2026-11-19/posts_117634741427255999_117634741427255999.parquet"
+        in res4.files_written[0]
+    )
+    table4 = pq.read_table(res4.files_written[0])
+    assert table4.column("id").to_pylist() == ["117634741427255999"]
+    assert table4.column("replies_count").to_pylist() == [None]
+    assert table4.column("media").to_pylist() == [[]]
+    assert table4.column("source_etag").to_pylist() == ['"etag-3"']
+    assert state.get_json("truth_social")["last_post_id"] == "117634741427255999"
 
 
 def test_truth_social_missing_etag_and_corrupt_response_preserves_state(tmp_path, caplog):
@@ -85,7 +147,7 @@ def test_truth_social_missing_etag_and_corrupt_response_preserves_state(tmp_path
         {"etag": '"prev"', "last_modified": "Tue, 17 Nov 2026 00:00:00 GMT"},
     )
     settings = IngestionSettings(_env_file=None, storage_uri=str(tmp_path / "bronze"))
-    connector = TruthSocialConnector()
+    connector = TruthSocialConnector(max_retries=0)
 
     def fixed_now() -> datetime:
         return datetime(2026, 11, 18, 8, 0, 0, tzinfo=UTC)
@@ -118,5 +180,33 @@ def test_truth_social_missing_etag_and_corrupt_response_preserves_state(tmp_path
     ) as client:
         res = connector.run(storage, state, settings, client, now_fn=fixed_now)
     assert res.status == "success"
-    assert res.records_written == 2
-    assert pq.read_table(res.files_written[0]).column("source_etag").to_pylist() == [None, None]
+    assert res.records_written == 1
+    assert pq.read_table(res.files_written[0]).column("source_etag").to_pylist() == [None]
+
+
+def test_truth_social_retries_429_with_escalating_delays(tmp_path):
+    storage = BronzeStorage(str(tmp_path / "bronze"))
+    state = StateStore(storage)
+    settings = IngestionSettings(_env_file=None, storage_uri=str(tmp_path / "bronze"))
+    sleeps: list[float] = []
+    connector = TruthSocialConnector(sleep_fn=sleeps.append)
+
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            return httpx.Response(429, text="rate limited")
+        return httpx.Response(200, json=[SAMPLE_POSTS[0]], headers={"ETag": '"ok"'})
+
+    def fixed_now() -> datetime:
+        return datetime(2026, 11, 18, 9, 0, 0, tzinfo=UTC)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        res = connector.run(storage, state, settings, client, now_fn=fixed_now)
+
+    assert attempts == 3
+    assert sleeps == [60.0, 900.0]
+    assert res.status == "success"
+    assert res.records_written == 1

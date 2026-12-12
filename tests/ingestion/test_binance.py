@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 import httpx
 import pyarrow.parquet as pq
@@ -42,6 +42,7 @@ def test_binance_pagination_midnight_split_excludes_unclosed_and_keeps_zero_volu
         storage_uri=str(tmp_path / "bronze"),
         binance_symbols=["BTCUSDT"],
         binance_interval="1m",
+        ingestion_lag_minutes=0,
     )
 
     page1 = [_kline(t_prev_day), _kline(t_mid_0)]
@@ -91,9 +92,11 @@ def test_binance_isolated_symbol_failure_preserves_watermarks_and_retries_429(tm
         storage_uri=str(tmp_path / "bronze"),
         binance_symbols=["BTCUSDT", "TRUMPUSDT"],
         binance_interval="5m",
+        ingestion_lag_minutes=0,
     )
 
     btc_attempts = 0
+    sleeps: list[float] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal btc_attempts
@@ -109,11 +112,12 @@ def test_binance_isolated_symbol_failure_preserves_watermarks_and_retries_429(tm
         caplog.at_level("WARNING"),
         httpx.Client(transport=httpx.MockTransport(handler)) as client,
     ):
-        res = BinanceConnector(max_retries=2, backoff_seconds=0.0).run(
+        res = BinanceConnector(max_retries=2, backoff_seconds=0.0, sleep_fn=sleeps.append).run(
             storage, state, settings, client, now_fn=lambda: now_dt
         )
 
     assert btc_attempts == 2
+    assert sleeps == [60.0]
     assert res.status == "partial_failure"
     assert res.records_written == 1
     assert state.get_json("binance_BTCUSDT_5m")["last_closed_open_time_ms"] == t1
@@ -123,9 +127,10 @@ def test_binance_isolated_symbol_failure_preserves_watermarks_and_retries_429(tm
 
 
 def test_binance_initial_lookback_without_state_and_already_caught_up(tmp_path):
-    now_dt = datetime(2026, 11, 18, 12, 0, 30, tzinfo=UTC)
-    expected_start_ms = int(datetime(2026, 11, 18, 11, 0, 0, tzinfo=UTC).timestamp() * 1000)
-    t_closed = int(datetime(2026, 11, 18, 11, 59, 0, tzinfo=UTC).timestamp() * 1000)
+    now_dt = datetime(2026, 11, 18, 2, 0, 30, tzinfo=UTC)
+    expected_start_ms = int(datetime(2026, 11, 18, 0, 0, 0, tzinfo=UTC).timestamp() * 1000)
+    t_closed_lagged = int(datetime(2026, 11, 18, 0, 59, 0, tzinfo=UTC).timestamp() * 1000)
+    t_too_recent = int(datetime(2026, 11, 18, 1, 0, 0, tzinfo=UTC).timestamp() * 1000)
 
     storage = BronzeStorage(str(tmp_path / "bronze"))
     state = StateStore(storage)
@@ -134,14 +139,15 @@ def test_binance_initial_lookback_without_state_and_already_caught_up(tmp_path):
         storage_uri=str(tmp_path / "bronze"),
         binance_symbols=["ETHUSDT"],
         binance_interval="1m",
-        binance_initial_lookback_hours=1,
+        backfill_start_date=date(2026, 11, 18),
+        ingestion_lag_minutes=60,
     )
 
     seen_starts: list[int] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen_starts.append(int(request.url.params["startTime"]))
-        return httpx.Response(200, json=[_kline(t_closed)])
+        return httpx.Response(200, json=[_kline(t_closed_lagged), _kline(t_too_recent)])
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         res1 = BinanceConnector().run(storage, state, settings, client, now_fn=lambda: now_dt)
@@ -150,6 +156,10 @@ def test_binance_initial_lookback_without_state_and_already_caught_up(tmp_path):
     assert seen_starts == [expected_start_ms]
     assert res1.status == "success"
     assert res1.records_written == 1
+    assert pq.read_table(res1.files_written[0]).column("open_time_ms").to_pylist() == [
+        t_closed_lagged
+    ]
+    assert state.get_json("binance_ETHUSDT_1m")["last_closed_open_time_ms"] == t_closed_lagged
     assert res2.status == "skipped"
     assert res2.records_written == 0
 
@@ -172,9 +182,11 @@ def test_binance_retries_http_date_and_garbage_retry_after_headers(tmp_path):
         storage_uri=str(tmp_path / "bronze"),
         binance_symbols=["BTCUSDT"],
         binance_interval="1m",
+        ingestion_lag_minutes=0,
     )
 
     attempts = 0
+    sleeps: list[float] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal attempts
@@ -186,11 +198,70 @@ def test_binance_retries_http_date_and_garbage_retry_after_headers(tmp_path):
         return httpx.Response(200, json=[_kline(t1)])
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        res = BinanceConnector(max_retries=2, backoff_seconds=0.0).run(
+        res = BinanceConnector(max_retries=2, backoff_seconds=0.0, sleep_fn=sleeps.append).run(
             storage, state, settings, client, now_fn=lambda: now_dt
         )
 
     assert attempts == 3
+    assert sleeps == [60.0]
     assert res.status == "success"
     assert res.records_written == 1
     assert state.get_json("binance_BTCUSDT_1m")["last_closed_open_time_ms"] == t1
+
+
+def test_binance_checkpoints_completed_utc_day_before_later_page_fails(tmp_path):
+    now_dt = datetime(2026, 11, 20, 0, 5, 0, tzinfo=UTC)
+    t_d1_a = int(datetime(2026, 11, 18, 23, 58, 0, tzinfo=UTC).timestamp() * 1000)
+    t_d1_b = t_d1_a + 60_000  # 23:59:00
+    t_d2_a = t_d1_b + 60_000  # 2026-11-19T00:00:00Z
+    t_d2_b = t_d2_a + 60_000  # 00:01:00
+    t_d2_c = t_d2_b + 60_000  # 00:02:00
+
+    storage = BronzeStorage(str(tmp_path / "bronze"))
+    state = StateStore(storage)
+    state.put_json("binance_BTCUSDT_1m", {"last_closed_open_time_ms": t_d1_a - 60_000})
+    settings = IngestionSettings(
+        _env_file=None,
+        storage_uri=str(tmp_path / "bronze"),
+        binance_symbols=["BTCUSDT"],
+        binance_interval="1m",
+        ingestion_lag_minutes=0,
+    )
+
+    page = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal page
+        page += 1
+        start_time = int(request.url.params["startTime"])
+        if start_time == t_d1_a:
+            return httpx.Response(200, json=[_kline(t_d1_a), _kline(t_d1_b)])
+        if start_time == t_d2_a:
+            return httpx.Response(200, json=[_kline(t_d2_a), _kline(t_d2_b)])
+        assert start_time == t_d2_c
+        return httpx.Response(500, text="upstream error")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        res = BinanceConnector(max_limit=2, max_retries=0).run(
+            storage, state, settings, client, now_fn=lambda: now_dt
+        )
+
+    assert page == 3
+    assert res.status == "failed"
+    assert "BTCUSDT" in res.details["errors"]
+
+    day1_file = (
+        tmp_path
+        / "bronze"
+        / "binance"
+        / "interval=1m"
+        / "symbol=BTCUSDT"
+        / "date=2026-11-18"
+        / f"klines_{t_d1_a}_{t_d1_b}.parquet"
+    )
+    assert day1_file.exists()
+    assert pq.read_table(day1_file).column("open_time_ms").to_pylist() == [t_d1_a, t_d1_b]
+    assert not (
+        tmp_path / "bronze" / "binance" / "interval=1m" / "symbol=BTCUSDT" / "date=2026-11-19"
+    ).exists()
+    assert state.get_json("binance_BTCUSDT_1m")["last_closed_open_time_ms"] == t_d1_b

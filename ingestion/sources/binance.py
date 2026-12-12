@@ -3,23 +3,24 @@
 from __future__ import annotations
 
 import logging
-import math
 import time
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
 import pyarrow as pa
 
 from ingestion.config import IngestionSettings, interval_to_ms
+from ingestion.http import DEFAULT_RATE_LIMIT_DELAYS, get_json_with_retry, parse_retry_after
 from ingestion.sources.base import IngestionResult
 from ingestion.state import StateStore
 from ingestion.storage import BronzeStorage
 
 logger = logging.getLogger(__name__)
+
+_parse_retry_after = parse_retry_after
 
 BINANCE_KLINE_ARROW_SCHEMA = pa.schema(
     [
@@ -45,25 +46,6 @@ BINANCE_KLINE_ARROW_SCHEMA = pa.schema(
 def align_down(ts_ms: int, interval_ms: int) -> int:
     """Align a millisecond timestamp down to the nearest interval boundary."""
     return (ts_ms // interval_ms) * interval_ms
-
-
-def _parse_retry_after(value: str | None, now: datetime | None = None) -> float:
-    """Parse an HTTP Retry-After header (seconds or HTTP-date) into non-negative seconds."""
-    if not value or not value.strip():
-        return 0.0
-    text = value.strip()
-    try:
-        seconds = float(text)
-    except ValueError:
-        try:
-            target = parsedate_to_datetime(text)
-        except (TypeError, ValueError):
-            return 0.0
-        if target.tzinfo is None:
-            target = target.replace(tzinfo=UTC)
-        ref = now if now is not None else datetime.now(UTC)
-        return max(0.0, (target - ref).total_seconds())
-    return max(0.0, seconds) if math.isfinite(seconds) else 0.0
 
 
 def _klines_to_arrow(
@@ -105,10 +87,14 @@ class BinanceConnector:
         max_limit: int = 1000,
         max_retries: int = 3,
         backoff_seconds: float = 1.0,
+        rate_limit_delays: Sequence[float] = DEFAULT_RATE_LIMIT_DELAYS,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self.max_limit = max_limit
         self.max_retries = max_retries
         self.backoff_seconds = backoff_seconds
+        self.rate_limit_delays = rate_limit_delays
+        self.sleep_fn = sleep_fn
 
     def _fetch_page(
         self,
@@ -127,73 +113,21 @@ class BinanceConnector:
             "endTime": str(end_time_ms),
             "limit": str(self.max_limit),
         }
-        max_attempts = max(1, self.max_retries + 1)
-
-        for attempt in range(1, max_attempts + 1):
-            try:
-                response = client.get(url, params=params)
-                response.raise_for_status()
-                payload = response.json()
-                if not isinstance(payload, list):
-                    raise TypeError(
-                        f"Expected list payload from Binance for {symbol}, got {type(payload).__name__}"
-                    )
-                return payload
-            except httpx.HTTPStatusError as exc:
-                status = exc.response.status_code
-                body_snippet = exc.response.text[:300]
-                retryable = status == 429 or status >= 500
-                if retryable and attempt < max_attempts:
-                    retry_after = _parse_retry_after(exc.response.headers.get("Retry-After"))
-                    delay = max(retry_after, self.backoff_seconds * (2 ** (attempt - 1)))
-                    logger.warning(
-                        "binance transient HTTP error, retrying: symbol=%s interval=%s "
-                        "attempt=%d/%d status=%s delay=%.2fs body=%r",
-                        symbol,
-                        interval,
-                        attempt,
-                        max_attempts,
-                        status,
-                        delay,
-                        body_snippet,
-                    )
-                    if delay > 0:
-                        time.sleep(delay)
-                    continue
-                logger.error(
-                    "binance fetch failed: symbol=%s interval=%s url=%s status=%s body=%r",
-                    symbol,
-                    interval,
-                    url,
-                    status,
-                    body_snippet,
-                )
-                raise
-            except (httpx.RequestError, ValueError) as exc:
-                if attempt < max_attempts:
-                    delay = self.backoff_seconds * (2 ** (attempt - 1))
-                    logger.warning(
-                        "binance request error, retrying: symbol=%s interval=%s "
-                        "attempt=%d/%d error=%s",
-                        symbol,
-                        interval,
-                        attempt,
-                        max_attempts,
-                        exc,
-                    )
-                    if delay > 0:
-                        time.sleep(delay)
-                    continue
-                logger.error(
-                    "binance fetch failed: symbol=%s interval=%s url=%s error=%s",
-                    symbol,
-                    interval,
-                    url,
-                    exc,
-                )
-                raise
-
-        raise RuntimeError(f"Unreachable retry loop termination for {symbol}")
+        payload = get_json_with_retry(
+            client,
+            url,
+            source=f"binance ({symbol} {interval})",
+            params=params,
+            rate_limit_delays=self.rate_limit_delays,
+            max_retries=self.max_retries,
+            backoff_seconds=self.backoff_seconds,
+            sleep_fn=self.sleep_fn,
+        )
+        if not isinstance(payload, list):
+            raise TypeError(
+                f"Expected list payload from Binance for {symbol}, got {type(payload).__name__}"
+            )
+        return payload
 
     def _ingest_symbol(
         self,
@@ -206,8 +140,8 @@ class BinanceConnector:
     ) -> tuple[int, list[str]]:
         interval = settings.binance_interval
         interval_ms = interval_to_ms(interval)
-        now_ms = int(now.timestamp() * 1000)
-        aligned_now_ms = align_down(now_ms, interval_ms)
+        effective_now_ms = int(now.timestamp() * 1000) - settings.ingestion_lag_minutes * 60_000
+        aligned_now_ms = align_down(effective_now_ms, interval_ms)
         max_closed_open_ms = aligned_now_ms - interval_ms
         end_time_ms = aligned_now_ms - 1
 
@@ -218,14 +152,37 @@ class BinanceConnector:
             start_ms = int(last_open_ms) + interval_ms
         else:
             start_ms = align_down(
-                now_ms - settings.binance_initial_lookback_hours * 3_600_000,
+                int(settings.backfill_start_utc().timestamp() * 1000),
                 interval_ms,
             )
 
         if start_ms > max_closed_open_ms:
             return 0, []
 
-        closed_rows: list[list[Any]] = []
+        total_records = 0
+        written_files: list[str] = []
+        pending_days: dict[str, list[list[Any]]] = defaultdict(list)
+
+        def _flush_day(date_str: str) -> None:
+            day_rows = pending_days.pop(date_str)
+            first_open = int(day_rows[0][0])
+            last_open = int(day_rows[-1][0])
+            rel_path = (
+                f"binance/interval={interval}/symbol={symbol}/date={date_str}/"
+                f"klines_{first_open}_{last_open}.parquet"
+            )
+            table = _klines_to_arrow(day_rows, symbol=symbol, interval=interval, ingested_at=now)
+            written_files.append(storage.write_parquet(rel_path, table))
+            state.put_json(
+                state_key,
+                {
+                    "symbol": symbol,
+                    "interval": interval,
+                    "last_closed_open_time_ms": last_open,
+                    "updated_at": now.isoformat(),
+                },
+            )
+
         cursor = start_ms
         while cursor <= max_closed_open_ms:
             batch = self._fetch_page(
@@ -239,43 +196,24 @@ class BinanceConnector:
             if not batch:
                 break
             for row in batch:
-                if int(row[6]) < now_ms:
-                    closed_rows.append(row)
+                if int(row[6]) < effective_now_ms:
+                    open_ms = int(row[0])
+                    date_str = datetime.fromtimestamp(open_ms / 1000, tz=UTC).strftime("%Y-%m-%d")
+                    pending_days[date_str].append(row)
+                    total_records += 1
+            if len(pending_days) > 1:
+                newest_date = max(pending_days)
+                for date_str in sorted(pending_days):
+                    if date_str != newest_date:
+                        _flush_day(date_str)
             cursor = int(batch[-1][0]) + interval_ms
             if len(batch) < self.max_limit or cursor > max_closed_open_ms:
                 break
 
-        if not closed_rows:
-            return 0, []
+        for date_str in sorted(pending_days):
+            _flush_day(date_str)
 
-        grouped: dict[str, list[list[Any]]] = defaultdict(list)
-        for row in closed_rows:
-            open_ms = int(row[0])
-            date_str = datetime.fromtimestamp(open_ms / 1000, tz=UTC).strftime("%Y-%m-%d")
-            grouped[date_str].append(row)
-
-        written_files: list[str] = []
-        for date_str, day_rows in sorted(grouped.items()):
-            first_open = int(day_rows[0][0])
-            last_open = int(day_rows[-1][0])
-            rel_path = (
-                f"binance/interval={interval}/symbol={symbol}/date={date_str}/"
-                f"klines_{first_open}_{last_open}.parquet"
-            )
-            table = _klines_to_arrow(day_rows, symbol=symbol, interval=interval, ingested_at=now)
-            written_files.append(storage.write_parquet(rel_path, table))
-
-        max_written_open_ms = max(int(r[0]) for r in closed_rows)
-        state.put_json(
-            state_key,
-            {
-                "symbol": symbol,
-                "interval": interval,
-                "last_closed_open_time_ms": max_written_open_ms,
-                "updated_at": now.isoformat(),
-            },
-        )
-        return len(closed_rows), written_files
+        return total_records, written_files
 
     def run(
         self,
