@@ -132,7 +132,7 @@ def test_pipeline_returns_failure_when_transform_fails(synthetic_bronze_dir, tmp
             silver_row_counts={},
             quarantine_row_counts={"quarantine_binance_candles": 1},
             dbt_test_passed=False,
-            error="dbt run failed: synthetic error",
+            error="dbt run failed: <bad> & error",
         )
 
     monkeypatch.setattr(etl_cli, "run_silver_transform", _failed_transform)
@@ -145,3 +145,12 @@ def test_pipeline_returns_failure_when_transform_fails(synthetic_bronze_dir, tmp
     assert result.silver_gate is None
     assert result.report_json.is_file()
     assert result.report_html.is_file()
+
+    payload = json.loads(result.report_json.read_text(encoding="utf-8"))
+    assert payload["overall_passed"] is False
+    assert payload["transform_error"] == "dbt run failed: <bad> & error"
+
+    html_text = result.report_html.read_text(encoding="utf-8")
+    assert "FAIL" in html_text
+    assert "<bad>" not in html_text
+    assert "dbt run failed: &lt;bad&gt; &amp; error" in html_text

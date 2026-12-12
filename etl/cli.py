@@ -111,6 +111,7 @@ def run_etl_pipeline(
             silver_result=None,
             quarantine_counts=transform.quarantine_row_counts,
             run_at_utc=run_at,
+            transform_error=transform.error or "Silver dbt transform failed",
         )
         return PipelineResult(
             success=False,

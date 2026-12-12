@@ -80,6 +80,7 @@ def _render_html(
     bronze_result: GateResult | None,
     silver_result: GateResult | None,
     quarantine_counts: dict[str, int],
+    transform_error: str | None = None,
 ) -> str:
     q_rows = (
         "".join(
@@ -87,6 +88,17 @@ def _render_html(
             for name, count in sorted(quarantine_counts.items())
         )
         or "<tr><td colspan='2' class='muted'>No quarantine tables reported</td></tr>"
+    )
+    transform_banner = (
+        "<section>"
+        f"<h2>Silver Transform {_badge(False)}</h2>"
+        "<div class='card'>"
+        f"<div class='card-head'><strong>dbt Transform Failure</strong>{_badge(False)}</div>"
+        f"<p style='padding: 0.75rem 1rem; margin: 0;'><code>{html.escape(transform_error)}</code></p>"
+        "</div>"
+        "</section>"
+        if transform_error
+        else ""
     )
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -130,6 +142,7 @@ def _render_html(
     </div>
   </section>
   {_render_stage_section(bronze_result, "Bronze Quality Gate")}
+  {transform_banner}
   {_render_stage_section(silver_result, "Silver Quality Gate")}
 </body>
 </html>
@@ -143,6 +156,7 @@ def write_validation_report(
     silver_result: GateResult | None,
     quarantine_counts: dict[str, int],
     run_at_utc: datetime,
+    transform_error: str | None = None,
 ) -> tuple[Path, Path]:
     """Write timestamped JSON, latest_report.json, and latest_report.html."""
     out_dir = Path(reports_dir)
@@ -150,7 +164,7 @@ def write_validation_report(
     run_at = _utc_iso(run_at_utc)
 
     results = [r for r in (bronze_result, silver_result) if r is not None]
-    overall_passed = all(r.passed for r in results) if results else True
+    overall_passed = (all(r.passed for r in results) if results else True) and not transform_error
 
     payload: dict[str, Any] = {
         "run_at_utc": run_at.isoformat(),
@@ -159,6 +173,8 @@ def write_validation_report(
         "silver": asdict(silver_result) if silver_result is not None else None,
         "quarantine_counts": {str(k): int(v) for k, v in quarantine_counts.items()},
     }
+    if transform_error:
+        payload["transform_error"] = transform_error
 
     serialized = json.dumps(payload, indent=2)
     timestamped_path = out_dir / f"report_{run_at.strftime('%Y%m%dT%H%M%SZ')}.json"
@@ -174,6 +190,7 @@ def write_validation_report(
             bronze_result=bronze_result,
             silver_result=silver_result,
             quarantine_counts=quarantine_counts,
+            transform_error=transform_error,
         ),
         encoding="utf-8",
     )
