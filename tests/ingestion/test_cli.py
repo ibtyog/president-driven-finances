@@ -1,6 +1,7 @@
 import os
 import signal
 import threading
+import time
 
 import httpx
 import pytest
@@ -150,3 +151,94 @@ def test_cli_registry_and_mempool_source_selection(tmp_path):
         transport=httpx.MockTransport(lambda req: httpx.Response(200, text="10"))
     ) as client:
         assert run_once("mempool_space", settings, client=client) == 0
+
+
+def test_cli_loop_interrupts_long_connector_sleep_and_skips_remaining(tmp_path, monkeypatch):
+    settings = IngestionSettings(
+        _env_file=None,
+        storage_uri=str(tmp_path / "bronze"),
+        poll_interval_seconds=60,
+    )
+    stop_event = threading.Event()
+    called_sleep_args: list[float] = []
+
+    assert not issubclass(cli_module._ShutdownRequested, Exception)
+
+    class _SleepingConnector:
+        name = "truth_social"
+
+        def __init__(self, sleep_fn=time.sleep):
+            self.sleep_fn = sleep_fn
+
+        def run(self, storage, state, settings, client, now_fn=None) -> IngestionResult:
+            assert self.sleep_fn is not time.sleep, "expected interruptible sleep_fn"
+            called_sleep_args.append(3600.0)
+            self.sleep_fn(3600.0)
+            return IngestionResult(
+                source=self.name,
+                status="success",
+                records_written=0,
+                files_written=[],
+                details={},
+            )
+
+    binance_fake = _FakeConnector("binance", ["success"])
+    mempool_fake = _FakeConnector("mempool_space", ["success"])
+    monkeypatch.setattr(cli_module, "TruthSocialConnector", _SleepingConnector)
+    monkeypatch.setattr(cli_module, "BinanceConnector", lambda sleep_fn=time.sleep: binance_fake)
+    monkeypatch.setattr(
+        cli_module,
+        "MempoolSpaceConnector",
+        lambda sleep_fn=time.sleep: mempool_fake,
+    )
+
+    timer = threading.Timer(0.05, stop_event.set)
+    timer.start()
+    start = time.monotonic()
+    try:
+        exit_code = run_loop("all", settings, stop_event=stop_event)
+    finally:
+        timer.cancel()
+        timer.join()
+    elapsed = time.monotonic() - start
+
+    assert exit_code == 0
+    assert elapsed < 2.0
+    assert called_sleep_args == [3600.0]
+    assert binance_fake.calls == 0
+    assert mempool_fake.calls == 0
+
+    # run_once skips remaining connectors when stop_event is set
+    first = _FakeConnector("truth_social", ["success"])
+    second = _FakeConnector("binance", ["success"])
+
+    class _StopAfterFirst(_FakeConnector):
+        def run(self, storage, state, settings, client, now_fn=None) -> IngestionResult:
+            stop_event_local.set()
+            return super().run(storage, state, settings, client, now_fn=now_fn)
+
+    stop_event_local = threading.Event()
+    stopper = _StopAfterFirst("truth_social", ["success"])
+    assert (
+        run_once(
+            "all",
+            settings,
+            registry={"truth_social": stopper, "binance": second},
+            stop_event=stop_event_local,
+        )
+        == 0
+    )
+    assert stopper.calls == 1
+    assert second.calls == 0
+
+    assert (
+        run_once(
+            "all",
+            settings,
+            registry={"truth_social": first, "binance": second},
+            stop_event=stop_event_local,
+        )
+        == 0
+    )
+    assert first.calls == 0
+    assert second.calls == 0

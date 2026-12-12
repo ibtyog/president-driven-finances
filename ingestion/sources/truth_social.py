@@ -136,10 +136,11 @@ class TruthSocialConnector:
         prev_state = state.get_json(self.name) or {}
 
         headers: dict[str, str] = {}
-        if prev_state.get("etag"):
-            headers["If-None-Match"] = str(prev_state["etag"])
-        if prev_state.get("last_modified"):
-            headers["If-Modified-Since"] = str(prev_state["last_modified"])
+        if prev_state.get("last_post_id") is not None:
+            if prev_state.get("etag"):
+                headers["If-None-Match"] = str(prev_state["etag"])
+            if prev_state.get("last_modified"):
+                headers["If-Modified-Since"] = str(prev_state["last_modified"])
 
         response = get_with_retry(
             client,

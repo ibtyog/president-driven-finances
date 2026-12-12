@@ -6,6 +6,7 @@ import argparse
 import logging
 import signal
 import threading
+import time
 from collections.abc import Callable
 from contextlib import nullcontext
 from logging.handlers import RotatingFileHandler
@@ -24,6 +25,10 @@ from ingestion.storage import BronzeStorage
 logger = logging.getLogger(__name__)
 
 _LOG_FORMAT = "%(asctime)s %(levelname)s [%(name)s] %(message)s"
+
+
+class _ShutdownRequested(BaseException):
+    """Raised from interruptible connector sleeps when shutdown is requested."""
 
 
 def configure_logging(log_file: str | None) -> logging.Logger:
@@ -56,12 +61,12 @@ def configure_logging(log_file: str | None) -> logging.Logger:
     return pkg_logger
 
 
-def build_registry() -> dict[str, SourceConnector]:
+def build_registry(sleep_fn: Callable[[float], None] = time.sleep) -> dict[str, SourceConnector]:
     """Build the default registry of configured source connectors."""
     connectors: tuple[SourceConnector, ...] = (
-        TruthSocialConnector(),
-        BinanceConnector(),
-        MempoolSpaceConnector(),
+        TruthSocialConnector(sleep_fn=sleep_fn),
+        BinanceConnector(sleep_fn=sleep_fn),
+        MempoolSpaceConnector(sleep_fn=sleep_fn),
     )
     return {connector.name: connector for connector in connectors}
 
@@ -83,6 +88,7 @@ def run_once(
     settings: IngestionSettings,
     registry: dict[str, SourceConnector] | None = None,
     client: httpx.Client | None = None,
+    stop_event: threading.Event | None = None,
 ) -> int:
     """Execute one ingestion pass for the selected source(s). Returns 0 on success, 1 on errors."""
     reg = registry if registry is not None else build_registry()
@@ -102,6 +108,8 @@ def run_once(
 
     with client_ctx as active_client:
         for connector in connectors:
+            if stop_event is not None and stop_event.is_set():
+                break
             try:
                 result = connector.run(storage, state, settings, active_client)
             except Exception:
@@ -142,6 +150,14 @@ def run_loop(
     waiter = sleep_fn or event.wait
     received_signals: list[int] = []
 
+    def _interruptible_sleep(seconds: float) -> None:
+        if event.wait(seconds):
+            raise _ShutdownRequested
+
+    active_registry = (
+        registry if registry is not None else build_registry(sleep_fn=_interruptible_sleep)
+    )
+
     def _handle_signal(signum: int, _frame: object) -> None:
         received_signals.append(signum)
         event.set()
@@ -156,7 +172,9 @@ def run_loop(
     try:
         while not event.is_set():
             try:
-                run_once(source, settings, registry=registry)
+                run_once(source, settings, registry=active_registry, stop_event=event)
+            except _ShutdownRequested:
+                break
             except Exception:
                 logger.exception("Unexpected error in ingestion loop for source=%s", source)
             if event.is_set():

@@ -210,3 +210,47 @@ def test_truth_social_retries_429_with_escalating_delays(tmp_path):
     assert sleeps == [60.0, 900.0]
     assert res.status == "success"
     assert res.records_written == 1
+
+
+def test_truth_social_upgrade_from_main_state_omits_conditional_headers(tmp_path):
+    storage = BronzeStorage(str(tmp_path / "bronze"))
+    state = StateStore(storage)
+    state.put_json(
+        "truth_social",
+        {
+            "etag": '"old-main-etag"',
+            "last_modified": "Tue, 17 Nov 2026 00:00:00 GMT",
+            "record_count": 100,
+        },
+    )
+    settings = IngestionSettings(
+        _env_file=None,
+        storage_uri=str(tmp_path / "bronze"),
+        backfill_start_date=date(2025, 1, 18),
+    )
+    connector = TruthSocialConnector()
+    seen_headers: list[httpx.Headers] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(request.headers)
+        return httpx.Response(
+            200,
+            json=SAMPLE_POSTS,
+            headers={"ETag": '"new-etag"', "Last-Modified": "Wed, 18 Nov 2026 05:01:49 GMT"},
+        )
+
+    def fixed_now() -> datetime:
+        return datetime(2026, 11, 18, 10, 0, 0, tzinfo=UTC)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        res = connector.run(storage, state, settings, client, now_fn=fixed_now)
+
+    assert len(seen_headers) == 1
+    assert "if-none-match" not in seen_headers[0]
+    assert "if-modified-since" not in seen_headers[0]
+    assert res.status == "success"
+    assert res.records_written == 1
+    assert len(res.files_written) == 1
+    assert "truth_social/date=2026-11-18/posts_" in res.files_written[0]
+    assert res.files_written[0].endswith(".parquet")
+    assert state.get_json("truth_social")["last_post_id"] == "117634741427255539"
