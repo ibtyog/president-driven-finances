@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
+from datetime import UTC, date, datetime, time
 from typing import Annotated
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 SUPPORTED_BINANCE_INTERVALS: dict[str, int] = {
@@ -55,10 +57,31 @@ class IngestionSettings(BaseSettings):
 
     mempool_base_url: str = "https://mempool.space"
     mempool_initial_lookback_hours: int = 720
-    mempool_request_delay_seconds: float = 0.05
+    mempool_request_delay_seconds: float = Field(default=0.3, ge=0.0)
+
+    backfill_start_date: date = date(2025, 1, 18)
+    ingestion_lag_minutes: int = Field(default=60, ge=0)
 
     poll_interval_seconds: int = 300
     http_timeout_seconds: float = 30.0
+
+    def backfill_start_utc(self) -> datetime:
+        """Return BACKFILL_START_DATE as midnight UTC."""
+        return datetime.combine(self.backfill_start_date, time.min, tzinfo=UTC)
+
+    @field_validator("backfill_start_date", mode="before")
+    @classmethod
+    def _parse_backfill_start_date(cls, value: object) -> date:
+        if isinstance(value, datetime):
+            raise ValueError("BACKFILL_START_DATE must be a YYYY-MM-DD date, not a datetime")  # noqa: TRY004 — Pydantic v2 requires ValueError to emit ValidationError
+        if isinstance(value, date):
+            return value
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", stripped):
+                raise ValueError(f"BACKFILL_START_DATE must be YYYY-MM-DD, got {value!r}")
+            return date.fromisoformat(stripped)
+        raise ValueError(f"BACKFILL_START_DATE must be YYYY-MM-DD, got {value!r}")
 
     @field_validator("binance_symbols", mode="before")
     @classmethod
