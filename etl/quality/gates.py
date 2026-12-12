@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
 
@@ -164,43 +163,48 @@ def _run_gx_suite(
     return checks
 
 
-def _parse_decimal(val: Any) -> Decimal | None:
-    if val is None or (isinstance(val, float) and pd.isna(val)):
-        return None
-    try:
-        return Decimal(str(val).strip())
-    except (InvalidOperation, ValueError):
-        return None
-
-
-def _is_valid_binance_ohlc_row(row: pd.Series) -> bool:
-    open_d = _parse_decimal(row.get("open"))
-    high_d = _parse_decimal(row.get("high"))
-    low_d = _parse_decimal(row.get("low"))
-    close_d = _parse_decimal(row.get("close"))
-    vol_d = _parse_decimal(row.get("volume"))
-    if None in (open_d, high_d, low_d, close_d, vol_d):
-        return False
-    assert open_d is not None and high_d is not None and low_d is not None
-    assert close_d is not None and vol_d is not None
+def _binance_ohlc_valid_mask(df: pd.DataFrame) -> pd.Series:
+    if df.empty:
+        return pd.Series([], dtype=bool, index=df.index)
+    open_s = pd.to_numeric(df["open"], errors="coerce")
+    high_s = pd.to_numeric(df["high"], errors="coerce")
+    low_s = pd.to_numeric(df["low"], errors="coerce")
+    close_s = pd.to_numeric(df["close"], errors="coerce")
+    vol_s = pd.to_numeric(df["volume"], errors="coerce")
+    inf = float("inf")
     return (
-        open_d > 0
-        and high_d > 0
-        and low_d > 0
-        and close_d > 0
-        and vol_d >= 0
-        and high_d >= low_d
-        and high_d >= max(open_d, close_d)
-        and low_d <= min(open_d, close_d)
+        (open_s > 0)
+        & (open_s < inf)
+        & (high_s > 0)
+        & (high_s < inf)
+        & (low_s > 0)
+        & (low_s < inf)
+        & (close_s > 0)
+        & (close_s < inf)
+        & (vol_s >= 0)
+        & (vol_s < inf)
+        & (high_s >= low_s)
+        & (high_s >= open_s)
+        & (high_s >= close_s)
+        & (low_s <= open_s)
+        & (low_s <= close_s)
     )
 
 
-def _has_truth_content_or_media(row: pd.Series) -> bool:
-    content = row.get("content")
-    has_text = isinstance(content, str) and bool(content.strip())
-    media = row.get("media")
-    has_media = media is not None and len(media) > 0
-    return has_text or has_media
+def _has_media_items(media: Any) -> bool:
+    if media is None or isinstance(media, (str, bytes)):
+        return False
+    if hasattr(media, "__len__"):
+        return len(media) > 0
+    return False
+
+
+def _truth_content_or_media_mask(df: pd.DataFrame) -> pd.Series:
+    if df.empty:
+        return pd.Series([], dtype=bool, index=df.index)
+    has_text = df["content"].fillna("").astype(str).str.strip().ne("")
+    has_media = df["media"].map(_has_media_items)
+    return has_text | has_media
 
 
 def _read_bronze_files(
@@ -272,11 +276,7 @@ def _build_bronze_expectations(source: str, df: pd.DataFrame) -> tuple[pd.DataFr
                 gx.expectations.ExpectColumnValuesToNotBeNull(column=col, meta=critical_meta)
             )
         val_df = df.copy()
-        val_df["_ohlc_valid"] = (
-            val_df.apply(_is_valid_binance_ohlc_row, axis=1)
-            if len(val_df)
-            else pd.Series([], dtype=bool)
-        )
+        val_df["_ohlc_valid"] = _binance_ohlc_valid_mask(val_df)
         exps.extend(
             [
                 gx.expectations.ExpectColumnValuesToBeInSet(
@@ -299,11 +299,7 @@ def _build_bronze_expectations(source: str, df: pd.DataFrame) -> tuple[pd.DataFr
                 gx.expectations.ExpectColumnValuesToNotBeNull(column=col, meta=critical_meta)
             )
         val_df = df.copy()
-        val_df["_has_content_or_media"] = (
-            val_df.apply(_has_truth_content_or_media, axis=1)
-            if len(val_df)
-            else pd.Series([], dtype=bool)
-        )
+        val_df["_has_content_or_media"] = _truth_content_or_media_mask(val_df)
         exps.append(
             gx.expectations.ExpectColumnValuesToBeInSet(
                 column="_has_content_or_media",

@@ -6,6 +6,7 @@ import json
 import shutil
 from datetime import UTC, datetime
 
+import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -16,6 +17,7 @@ from etl.quality import (
     run_silver_validation,
     write_validation_report,
 )
+from etl.quality.gates import _binance_ohlc_valid_mask, _truth_content_or_media_mask
 from etl.transform import run_silver_transform
 
 
@@ -213,3 +215,49 @@ def test_silver_gate_fails_on_empty_post_and_html_report_escapes_special_chars(
     assert "<script>alert('xss')</script>" not in html_text
     assert "&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt; &amp; warning" in html_text
     assert "quarantine_&lt;bad&gt;" in html_text
+
+
+def test_truth_media_null_safety_and_vectorized_binance_ohlc_mask(synthetic_bronze_dir, tmp_path):
+    # Null / NaN / pd.NA / scalar media values must not raise TypeError
+    truth_df = pd.DataFrame(
+        {
+            "content": ["", "   ", None, "", "hello", ""],
+            "media": [float("nan"), pd.NA, None, [], None, ["https://cdn.example.com/a.png"]],
+        }
+    )
+    mask = _truth_content_or_media_mask(truth_df).tolist()
+    assert mask == [False, False, False, False, True, True]
+
+    # Vectorized Binance OHLC mask catches non-numeric, inf, negative, and inverted high/low rows
+    ohlc_df = pd.DataFrame(
+        {
+            "open": ["100.0", "bad", "100.0", "100.0", "100.0", "inf"],
+            "high": ["105.0", "105.0", "99.0", "102.0", "105.0", "105.0"],
+            "low": ["95.0", "95.0", "101.0", "95.0", "101.0", "95.0"],
+            "close": ["102.0", "102.0", "100.0", "103.0", "102.0", "102.0"],
+            "volume": ["10.0", "10.0", "10.0", "10.0", "-1.0", "10.0"],
+        }
+    )
+    ohlc_mask = _binance_ohlc_valid_mask(ohlc_df).tolist()
+    assert ohlc_mask == [True, False, False, False, False, False]
+
+    # Also verify end-to-end Bronze gate handles a Parquet file containing a null media entry
+    bronze_dir, run_at = synthetic_bronze_dir
+    ts_files = list((bronze_dir / "truth_social").rglob("posts_*.parquet"))
+    assert ts_files
+    ts_table = pq.read_table(ts_files[0])
+    media_idx = ts_table.schema.get_field_index("media")
+    media_vals = ts_table["media"].to_pylist()
+    media_vals[0] = None
+    pq.write_table(
+        ts_table.set_column(
+            media_idx, "media", pa.array(media_vals, type=ts_table.schema.field("media").type)
+        ),
+        ts_files[0],
+        compression="zstd",
+    )
+
+    settings = _make_settings(bronze_dir, tmp_path)
+    bronze_result = run_bronze_validation(settings, run_at_utc=run_at)
+    assert bronze_result.passed is True
+    assert any("Binance OHLC" in w for w in bronze_result.warnings)
