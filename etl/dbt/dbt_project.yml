@@ -5,7 +5,6 @@ config-version: 2
 profile: "pdf_dbt"
 
 model-paths: ["models"]
-test-paths: ["tests"]
 seed-paths: ["seeds"]
 macro-paths: ["macros"]
 
