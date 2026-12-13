@@ -207,7 +207,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser(
         "transform",
-        help="Run dbt seed, dbt run, and dbt test to materialize Silver and Quarantine Parquets",
+        help="Run dbt seed and dbt run to materialize Silver and Quarantine Parquets",
     )
 
     validate_cmd = subparsers.add_parser(

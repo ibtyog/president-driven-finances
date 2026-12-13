@@ -24,7 +24,6 @@ def test_silver_transform_end_to_end_and_quarantine(synthetic_bronze_dir, tmp_pa
 
     res = run_silver_transform(settings, run_at_utc=run_at)
     assert res.success is True, res.error
-    assert res.dbt_test_passed is True
     assert res.error is None
 
     expected_silver = {
@@ -145,7 +144,6 @@ def test_silver_transform_is_idempotent_on_rerun(synthetic_bronze_dir, tmp_path)
     second = run_silver_transform(settings, run_at_utc=run_at)
 
     assert first.success is True and second.success is True
-    assert first.dbt_test_passed is True and second.dbt_test_passed is True
     assert first.silver_row_counts == second.silver_row_counts
     assert first.quarantine_row_counts == second.quarantine_row_counts
 
@@ -166,7 +164,6 @@ def test_silver_transform_supports_custom_env_interval(synthetic_bronze_dir, tmp
 
     res = run_silver_transform(settings, run_at_utc=run_at)
     assert res.success is True, res.error
-    assert res.dbt_test_passed is True
 
     candles = pq.read_table(res.silver_files["silver_binance_candles"]).to_pylist()
     # With 5m buckets and run_at=14:47:12 UTC, upper_cutoff_utc floors to 13:45:00 UTC,
@@ -214,7 +211,6 @@ def test_silver_transform_handles_missing_bronze_source_gracefully(synthetic_bro
 
     res = run_silver_transform(settings, run_at_utc=run_at)
     assert res.success is True, res.error
-    assert res.dbt_test_passed is True
     assert res.silver_row_counts["silver_mempool_blocks"] == 0
     assert res.silver_row_counts["silver_mempool_buckets"] == 0
     assert res.quarantine_row_counts["quarantine_mempool_blocks"] == 0

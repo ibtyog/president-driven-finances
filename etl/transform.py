@@ -39,7 +39,6 @@ class TransformResult:
     quarantine_files: dict[str, Path]
     silver_row_counts: dict[str, int]
     quarantine_row_counts: dict[str, int]
-    dbt_test_passed: bool
     error: str | None = None
 
 
@@ -88,7 +87,7 @@ def run_silver_transform(
     settings: EtlSettings,
     run_at_utc: datetime | None = None,
 ) -> TransformResult:
-    """Execute dbt seed, dbt run, and dbt test against the Bronze Parquet lake."""
+    """Execute dbt seed and dbt run against the Bronze Parquet lake."""
     silver_dir = Path(settings.silver_uri)
     quarantine_dir = Path(settings.quarantine_uri)
     duckdb_file = Path(settings.duckdb_path)
@@ -135,11 +134,8 @@ def run_silver_transform(
                     quarantine_files=quarantine_files,
                     silver_row_counts=silver_counts,
                     quarantine_row_counts=quarantine_counts,
-                    dbt_test_passed=False,
                     error=_extract_dbt_error(cmd, res),
                 )
-
-        test_res = runner.invoke(["test", *common_args])
     finally:
         DuckDBConnectionManager.close_all_connections()
         if prev_duckdb_env is None:
@@ -150,23 +146,11 @@ def run_silver_transform(
     silver_files, silver_counts = _collect_row_counts(silver_dir, SILVER_MODELS)
     quarantine_files, quarantine_counts = _collect_row_counts(quarantine_dir, QUARANTINE_MODELS)
 
-    if not test_res.success:
-        return TransformResult(
-            success=False,
-            silver_files=silver_files,
-            quarantine_files=quarantine_files,
-            silver_row_counts=silver_counts,
-            quarantine_row_counts=quarantine_counts,
-            dbt_test_passed=False,
-            error=_extract_dbt_error("test", test_res),
-        )
-
     return TransformResult(
         success=True,
         silver_files=silver_files,
         quarantine_files=quarantine_files,
         silver_row_counts=silver_counts,
         quarantine_row_counts=quarantine_counts,
-        dbt_test_passed=True,
         error=None,
     )

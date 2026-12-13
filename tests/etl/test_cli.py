@@ -131,7 +131,6 @@ def test_pipeline_returns_failure_when_transform_fails(synthetic_bronze_dir, tmp
             quarantine_files={},
             silver_row_counts={},
             quarantine_row_counts={"quarantine_binance_candles": 1},
-            dbt_test_passed=False,
             error="dbt run failed: <bad> & error",
         )
 

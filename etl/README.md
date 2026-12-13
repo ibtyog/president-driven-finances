@@ -5,7 +5,7 @@ Silver transformations (`dbt-duckdb`), quarantine routing, and Great Expectation
 ## Pipeline Flow (`etl run`)
 
 1. **Bronze Quality Gate (`run_bronze_validation`)** — validates Parquet readability, required columns, non-null keys, and row-level anomaly warnings under `BRONZE_URI`. Aborts before transformation on critical failures and writes a failure report.
-2. **Silver & Quarantine Transforms (`run_silver_transform`)** — runs `dbt seed`, `dbt run`, and `dbt test` (`etl/dbt/`) using DuckDB (`DUCKDB_PATH`), deduplicating Bronze records, enforcing the `upper_cutoff_utc` lag boundary, and writing Parquet outputs to `SILVER_URI` and `QUARANTINE_URI`:
+2. **Silver & Quarantine Transforms (`run_silver_transform`)** — runs `dbt seed` and `dbt run` (`etl/dbt/`) using DuckDB (`DUCKDB_PATH`), deduplicating Bronze records, enforcing the `upper_cutoff_utc` lag boundary, and writing Parquet outputs to `SILVER_URI` and `QUARANTINE_URI`:
    - Silver: `silver_binance_candles`, `silver_truth_social_posts`, `silver_mempool_blocks`, `silver_mempool_buckets`
    - Quarantine: `quarantine_binance_candles`, `quarantine_truth_social_posts`, `quarantine_mempool_blocks`
 3. **Silver Quality Gate (`run_silver_validation`)** — validates schemas, row counts, uniqueness, OHLC invariants, and domain values on the materialized Silver Parquets.
@@ -20,7 +20,7 @@ uv sync --extra ingestion --extra etl --extra orchestration
 uv run etl run
 uv run etl run --allow-missing-sources
 
-# Run only the dbt seed/run/test Silver transformation
+# Run only the dbt seed/run Silver transformation
 uv run etl transform
 
 # Run only Great Expectations gates and write reports
