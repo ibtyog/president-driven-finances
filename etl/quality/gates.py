@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -14,17 +15,52 @@ import pyarrow.parquet as pq
 from great_expectations.expectations.conditions import Column
 
 from etl.config import EtlSettings
-from etl.transform import discover_bronze_sources
+from etl.transform import DBT_PROJECT_DIR, discover_bronze_sources
 
 Severity = Literal["critical", "warning"]
 
-ASSET_SYMBOLS: tuple[str, ...] = ("BTC", "ETH", "SOL", "XRP", "TRUMP")
-TRADING_PAIRS: tuple[str, ...] = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "TRUMPUSDT")
+ASSET_METADATA_SEED_PATH: Path = DBT_PROJECT_DIR / "seeds" / "asset_metadata.csv"
 POST_TYPES: tuple[str, ...] = ("Original", "ReTruth")
 CONTENT_FORMATS: tuple[str, ...] = ("Text_Only", "Media_And_Text", "Media_Only", "URL_Only")
 FEE_REGIMES: tuple[str, ...] = ("Unknown", "Cheap", "Normal", "Elevated", "Spike")
 UTILIZATION_BANDS: tuple[str, ...] = ("Unknown", "Under_P25", "Normal_IQR", "Near_Full_Cap")
 CONGESTION_LEVELS: tuple[str, ...] = ("Unknown", "Low", "Moderate", "High", "Critical")
+
+
+def _load_asset_metadata_sets(
+    seed_path: Path = ASSET_METADATA_SEED_PATH,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Load allowed (asset_symbols, trading_pairs) from the dbt asset_metadata seed CSV."""
+    with seed_path.open("r", encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh)
+        fieldnames = set(reader.fieldnames or ())
+        for required_col in ("asset_symbol", "trading_pair"):
+            if required_col not in fieldnames:
+                raise ValueError(
+                    f"Missing required column '{required_col}' in asset metadata seed: {seed_path}"
+                )
+
+        symbols: list[str] = []
+        pairs: list[str] = []
+        for idx, row in enumerate(reader, start=2):
+            sym = (row.get("asset_symbol") or "").strip()
+            pair = (row.get("trading_pair") or "").strip()
+            if not sym:
+                raise ValueError(
+                    f"Empty 'asset_symbol' on row {idx} in asset metadata seed: {seed_path}"
+                )
+            if not pair:
+                raise ValueError(
+                    f"Empty 'trading_pair' on row {idx} in asset metadata seed: {seed_path}"
+                )
+            if sym not in symbols:
+                symbols.append(sym)
+            if pair not in pairs:
+                pairs.append(pair)
+
+    if not symbols:
+        raise ValueError(f"Asset metadata seed has no rows: {seed_path}")
+    return tuple(symbols), tuple(pairs)
 
 BRONZE_REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
     "binance": (
@@ -277,11 +313,12 @@ def _build_bronze_expectations(source: str, df: pd.DataFrame) -> tuple[pd.DataFr
             )
         val_df = df.copy()
         val_df["_ohlc_valid"] = _binance_ohlc_valid_mask(val_df)
+        _, trading_pairs = _load_asset_metadata_sets()
         exps.extend(
             [
                 gx.expectations.ExpectColumnValuesToBeInSet(
                     column="symbol",
-                    value_set=list(TRADING_PAIRS),
+                    value_set=list(trading_pairs),
                     meta={**warning_meta, "label": "Binance known trading_pair"},
                 ),
                 gx.expectations.ExpectColumnValuesToBeInSet(
@@ -422,6 +459,7 @@ def run_bronze_validation(
 
 def _silver_specs() -> dict[str, tuple[tuple[str, ...], list[Any]]]:
     crit = {"severity": "critical"}
+    asset_symbols, _ = _load_asset_metadata_sets()
     return {
         "silver_binance_candles": (
             (
@@ -445,7 +483,7 @@ def _silver_specs() -> dict[str, tuple[tuple[str, ...], list[Any]]]:
                     column_list=["asset_symbol", "slot_start_utc"], meta=crit
                 ),
                 gx.expectations.ExpectColumnValuesToBeInSet(
-                    column="asset_symbol", value_set=list(ASSET_SYMBOLS), meta=crit
+                    column="asset_symbol", value_set=list(asset_symbols), meta=crit
                 ),
                 gx.expectations.ExpectColumnValuesToBeBetween(
                     column="open_price", min_value=0, strict_min=True, meta=crit
@@ -489,8 +527,26 @@ def _silver_specs() -> dict[str, tuple[tuple[str, ...], list[Any]]]:
                 gx.expectations.ExpectColumnValuesToBeBetween(
                     column="taker_buy_quote_asset_volume", min_value=0, meta=crit
                 ),
+                gx.expectations.ExpectColumnPairValuesAToBeGreaterThanB(
+                    column_A="volume",
+                    column_B="taker_buy_base_asset_volume",
+                    or_equal=True,
+                    meta=crit,
+                ),
+                gx.expectations.ExpectColumnPairValuesAToBeGreaterThanB(
+                    column_A="quote_asset_volume",
+                    column_B="taker_buy_quote_asset_volume",
+                    or_equal=True,
+                    meta=crit,
+                ),
                 gx.expectations.ExpectColumnValuesToBeBetween(
                     column="candle_count", min_value=1, meta=crit
+                ),
+                gx.expectations.ExpectColumnPairValuesAToBeGreaterThanB(
+                    column_A="expected_candle_count",
+                    column_B="candle_count",
+                    or_equal=True,
+                    meta=crit,
                 ),
             ],
         ),

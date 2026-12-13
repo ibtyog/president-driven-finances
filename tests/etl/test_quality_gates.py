@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import shutil
 from datetime import UTC, datetime
+from decimal import Decimal
 
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 
 from etl.config import EtlSettings
 from etl.quality import (
@@ -261,3 +263,63 @@ def test_truth_media_null_safety_and_vectorized_binance_ohlc_mask(synthetic_bron
     bronze_result = run_bronze_validation(settings, run_at_utc=run_at)
     assert bronze_result.passed is True
     assert any("Binance OHLC" in w for w in bronze_result.warnings)
+
+
+def test_load_asset_metadata_sets_reads_csv_and_validates(tmp_path):
+    from etl.quality.gates import _load_asset_metadata_sets
+
+    custom_csv = tmp_path / "asset_metadata.csv"
+    custom_csv.write_text(
+        "asset_id,asset_symbol,trading_pair\n1,BTC,BTCUSDT\n2, DOGE , DOGEUSDT \n",
+        encoding="utf-8",
+    )
+    symbols, pairs = _load_asset_metadata_sets(custom_csv)
+    assert symbols == ("BTC", "DOGE")
+    assert pairs == ("BTCUSDT", "DOGEUSDT")
+
+    bad_csv = tmp_path / "bad.csv"
+    bad_csv.write_text("asset_id,asset_symbol\n1,BTC\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="trading_pair"):
+        _load_asset_metadata_sets(bad_csv)
+
+    empty_val_csv = tmp_path / "empty_val.csv"
+    empty_val_csv.write_text("asset_id,asset_symbol,trading_pair\n1,,BTCUSDT\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="asset_symbol"):
+        _load_asset_metadata_sets(empty_val_csv)
+
+    with pytest.raises(FileNotFoundError):
+        _load_asset_metadata_sets(tmp_path / "missing.csv")
+
+
+@pytest.mark.parametrize(
+    ("column", "bad_value"),
+    [
+        ("taker_buy_base_asset_volume", 999999.0),
+        ("taker_buy_quote_asset_volume", 999999999999.0),
+        ("candle_count", 999),
+        ("asset_symbol", "DOGE"),
+    ],
+)
+def test_silver_gate_fails_on_binance_invariants_and_unknown_asset(
+    synthetic_bronze_dir, tmp_path, column, bad_value
+):
+    bronze_dir, run_at = synthetic_bronze_dir
+    settings = _make_settings(bronze_dir, tmp_path)
+    transform_res = run_silver_transform(settings, run_at_utc=run_at)
+    assert transform_res.success is True, transform_res.error
+
+    candles_path = transform_res.silver_files["silver_binance_candles"]
+    table = pq.read_table(candles_path)
+    idx = table.schema.get_field_index(column)
+    col_type = table.schema.field(column).type
+    vals = table[column].to_pylist()
+    if pa.types.is_decimal(col_type):
+        vals[0] = Decimal(str(bad_value))
+    else:
+        vals[0] = bad_value
+    table = table.set_column(idx, column, pa.array(vals, type=col_type))
+    pq.write_table(table, candles_path)
+
+    silver_result = run_silver_validation(settings, run_at_utc=run_at)
+    assert silver_result.passed is False
+    assert any(column in err for err in silver_result.errors)
