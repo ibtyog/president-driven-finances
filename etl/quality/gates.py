@@ -31,7 +31,7 @@ def _load_asset_metadata_sets(
     seed_path: Path = ASSET_METADATA_SEED_PATH,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Load allowed (asset_symbols, trading_pairs) from the dbt asset_metadata seed CSV."""
-    with seed_path.open("r", encoding="utf-8", newline="") as fh:
+    with seed_path.open("r", encoding="utf-8-sig", newline="") as fh:
         reader = csv.DictReader(fh)
         fieldnames = set(reader.fieldnames or ())
         for required_col in ("asset_symbol", "trading_pair"):
@@ -53,10 +53,16 @@ def _load_asset_metadata_sets(
                 raise ValueError(
                     f"Empty 'trading_pair' on row {idx} in asset metadata seed: {seed_path}"
                 )
-            if sym not in symbols:
-                symbols.append(sym)
-            if pair not in pairs:
-                pairs.append(pair)
+            if sym in symbols:
+                raise ValueError(
+                    f"Duplicate 'asset_symbol' {sym!r} on row {idx} in asset metadata seed: {seed_path}"
+                )
+            if pair in pairs:
+                raise ValueError(
+                    f"Duplicate 'trading_pair' {pair!r} on row {idx} in asset metadata seed: {seed_path}"
+                )
+            symbols.append(sym)
+            pairs.append(pair)
 
     if not symbols:
         raise ValueError(f"Asset metadata seed has no rows: {seed_path}")

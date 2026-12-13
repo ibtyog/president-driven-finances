@@ -131,7 +131,7 @@ class EtlSettings(BaseSettings):
         has_truth_social: bool = True,
         has_mempool: bool = True,
     ) -> dict[str, Any]:
-        """Build the --vars dictionary passed to dbt seed/run/test."""
+        """Build the --vars dictionary passed to dbt seed/run."""
         return {
             "bronze_uri": self.bronze_posix(),
             "silver_uri": self.silver_posix(),

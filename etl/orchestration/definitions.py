@@ -182,7 +182,7 @@ def bronze_quality_gate(context: AssetExecutionContext) -> dg.MaterializeResult:
     retry_policy=_SILVER_RETRY_POLICY,
 )
 def silver_dbt_models(context: AssetExecutionContext):
-    """Run dbt-duckdb seed/run/test to materialize all Silver and Quarantine Parquet tables."""
+    """Run dbt-duckdb seed/run to materialize all Silver and Quarantine Parquet tables."""
     etl_settings = EtlSettings()
     run_at = _utcnow()
     transform = run_silver_transform(etl_settings, run_at_utc=run_at)

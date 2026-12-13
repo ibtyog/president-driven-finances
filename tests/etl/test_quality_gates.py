@@ -287,6 +287,14 @@ def test_load_asset_metadata_sets_reads_csv_and_validates(tmp_path):
     with pytest.raises(ValueError, match="asset_symbol"):
         _load_asset_metadata_sets(empty_val_csv)
 
+    dup_csv = tmp_path / "dup.csv"
+    dup_csv.write_text(
+        "asset_id,asset_symbol,trading_pair\n1,BTC,BTCUSDT\n2,ETH,BTCUSDT\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Duplicate 'trading_pair'"):
+        _load_asset_metadata_sets(dup_csv)
+
     with pytest.raises(FileNotFoundError):
         _load_asset_metadata_sets(tmp_path / "missing.csv")
 
