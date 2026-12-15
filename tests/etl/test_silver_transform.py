@@ -9,7 +9,13 @@ import duckdb
 import pyarrow.parquet as pq
 
 from etl.config import EtlSettings
-from etl.transform import discover_bronze_sources, run_silver_transform
+from etl.transform import (
+    DBT_PROJECT_DIR,
+    QUARANTINE_MODELS,
+    SILVER_MODELS,
+    discover_bronze_sources,
+    run_silver_transform,
+)
 
 
 def test_silver_transform_end_to_end_and_quarantine(synthetic_bronze_dir, tmp_path):
@@ -222,3 +228,32 @@ def test_silver_transform_handles_missing_bronze_source_gracefully(synthetic_bro
     q_path = res.quarantine_files["quarantine_mempool_blocks"]
     assert q_path.exists()
     assert pq.read_metadata(q_path).num_rows == 0
+
+
+def test_silver_transform_ignores_models_under_gold_directory(synthetic_bronze_dir, tmp_path):
+    bronze_dir, run_at = synthetic_bronze_dir
+    settings = EtlSettings(
+        _env_file=None,
+        bronze_uri=str(bronze_dir),
+        silver_uri=str(tmp_path / "silver"),
+        quarantine_uri=str(tmp_path / "quarantine"),
+        duckdb_path=str(tmp_path / "pdf.duckdb"),
+    )
+
+    gold_dir = DBT_PROJECT_DIR / "models" / "gold"
+    gold_dir_existed = gold_dir.exists()
+    dummy_model = gold_dir / "_dummy_stage3_guard.sql"
+    gold_dir.mkdir(parents=True, exist_ok=True)
+    dummy_model.write_text("SELECT * FROM nonexistent_table_that_must_not_run\n", encoding="utf-8")
+
+    try:
+        res = run_silver_transform(settings, run_at_utc=run_at)
+        assert res.success is True, res.error
+        assert set(res.silver_files.keys()) == set(SILVER_MODELS)
+        assert set(res.quarantine_files.keys()) == set(QUARANTINE_MODELS)
+        for path in [*res.silver_files.values(), *res.quarantine_files.values()]:
+            assert path.exists()
+    finally:
+        dummy_model.unlink(missing_ok=True)
+        if not gold_dir_existed and gold_dir.exists() and not any(gold_dir.iterdir()):
+            gold_dir.rmdir()
