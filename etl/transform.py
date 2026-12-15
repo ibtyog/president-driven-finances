@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -27,6 +28,14 @@ QUARANTINE_MODELS: tuple[str, ...] = (
     "quarantine_binance_candles",
     "quarantine_truth_social_posts",
     "quarantine_mempool_blocks",
+)
+
+SILVER_DBT_SEEDS: tuple[str, ...] = ("asset_metadata",)
+
+SILVER_DBT_SELECTORS: tuple[str, ...] = (
+    "path:models/staging",
+    "path:models/silver",
+    "path:models/quarantine",
 )
 
 
@@ -83,6 +92,19 @@ def _collect_row_counts(
     return files, counts
 
 
+def _invoke_dbt(
+    runner: dbtRunner,
+    command: str,
+    common_args: list[str],
+    select: Sequence[str] = (),
+) -> dbtRunnerResult:
+    """Invoke a dbt CLI command with optional --select targets."""
+    args = [command, *common_args]
+    if select:
+        args.extend(["--select", *select])
+    return runner.invoke(args)
+
+
 def run_silver_transform(
     settings: EtlSettings,
     run_at_utc: datetime | None = None,
@@ -121,8 +143,11 @@ def run_silver_transform(
     prev_duckdb_env = os.environ.get("PDF_DUCKDB_PATH")
     os.environ["PDF_DUCKDB_PATH"] = settings.duckdb_posix()
     try:
-        for cmd in ("seed", "run"):
-            res = runner.invoke([cmd, *common_args])
+        for cmd, select in (
+            ("seed", SILVER_DBT_SEEDS),
+            ("run", SILVER_DBT_SELECTORS),
+        ):
+            res = _invoke_dbt(runner, cmd, common_args, select=select)
             if not res.success:
                 silver_files, silver_counts = _collect_row_counts(silver_dir, SILVER_MODELS)
                 quarantine_files, quarantine_counts = _collect_row_counts(

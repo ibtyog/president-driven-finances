@@ -330,3 +330,51 @@ def test_mempool_skips_when_lagged_cutoff_precedes_backfill_start_and_rejects_ga
         MempoolSpaceConnector(sleep_fn=lambda _: None).run(
             storage, state, settings, client, now_fn=lambda: now_dt
         )
+
+
+def test_mempool_logs_checkpoint_on_buffer_flush(tmp_path, caplog):
+    now_dt = datetime(2025, 1, 18, 2, 0, 0, tzinfo=UTC)
+    start_ts = int(datetime(2025, 1, 18, 0, 0, 0, tzinfo=UTC).timestamp())
+    cutoff_ts = int(now_dt.timestamp()) - 60 * 60
+
+    storage = BronzeStorage(str(tmp_path / "bronze"))
+    state = StateStore(storage)
+    settings = IngestionSettings(
+        _env_file=None,
+        storage_uri=str(tmp_path / "bronze"),
+        backfill_start_date=date(2025, 1, 18),
+        ingestion_lag_minutes=60,
+        mempool_request_delay_seconds=0.0,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == f"/api/v1/mining/blocks/timestamp/{start_ts}":
+            return httpx.Response(
+                200, json={"height": 101, "timestamp": "2025-01-18T00:05:00.000Z"}
+            )
+        if path == f"/api/v1/mining/blocks/timestamp/{cutoff_ts}":
+            return httpx.Response(
+                200, json={"height": 104, "timestamp": "2025-01-18T00:55:00.000Z"}
+            )
+        if path == "/api/v1/blocks/102":
+            return httpx.Response(
+                200, json=[_block(102, start_ts + 600), _block(101, start_ts + 300)]
+            )
+        if path == "/api/v1/blocks/104":
+            return httpx.Response(
+                200, json=[_block(104, start_ts + 1200), _block(103, start_ts + 900)]
+            )
+        return httpx.Response(404)
+
+    with (
+        caplog.at_level("INFO"),
+        httpx.Client(transport=httpx.MockTransport(handler)) as client,
+    ):
+        res = MempoolSpaceConnector(checkpoint_blocks=2, sleep_fn=lambda _: None).run(
+            storage, state, settings, client, now_fn=lambda: now_dt
+        )
+
+    assert res.status == "success"
+    assert "mempool_space checkpoint: blocks=2/4 last_block_height=102" in caplog.text
+    assert "mempool_space checkpoint: blocks=4/4 last_block_height=104" in caplog.text

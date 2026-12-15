@@ -36,6 +36,28 @@ TRUTH_SOCIAL_ARROW_SCHEMA = pa.schema(
 )
 
 
+def _format_age(latest_iso: str | None, now: datetime) -> str:
+    """Format elapsed age from an ISO-8601 timestamp string to `now` as human-readable text."""
+    if not latest_iso:
+        return "unknown"
+    try:
+        latest_dt = datetime.fromisoformat(latest_iso)
+    except (TypeError, ValueError):
+        return "unknown"
+    if latest_dt.tzinfo is None:
+        latest_dt = latest_dt.replace(tzinfo=UTC)
+    else:
+        latest_dt = latest_dt.astimezone(UTC)
+    age_seconds = max(0.0, (now.astimezone(UTC) - latest_dt).total_seconds())
+    if age_seconds < 60:
+        return f"{age_seconds:.0f}s"
+    if age_seconds < 3600:
+        return f"{age_seconds / 60:.1f}m"
+    if age_seconds < 86400:
+        return f"{age_seconds / 3600:.1f}h"
+    return f"{age_seconds / 86400:.1f}d"
+
+
 def _parse_archive_rows(payload: object) -> list[tuple[int, datetime, dict[str, Any]]]:
     """Validate the archive JSON list and parse each post's integer ID and UTC timestamp."""
     if not isinstance(payload, list):
@@ -134,6 +156,12 @@ class TruthSocialConnector:
     ) -> IngestionResult:
         now = (now_fn or (lambda: datetime.now(UTC)))().astimezone(UTC)
         prev_state = state.get_json(self.name) or {}
+        prev_latest_post_raw = prev_state.get("last_post_created_at")
+        prev_latest_post_iso = (
+            prev_latest_post_raw
+            if isinstance(prev_latest_post_raw, str) and prev_latest_post_raw.strip()
+            else None
+        )
 
         headers: dict[str, str] = {}
         if prev_state.get("last_post_id") is not None:
@@ -154,18 +182,29 @@ class TruthSocialConnector:
             sleep_fn=self.sleep_fn,
         )
         if response.status_code == 304:
-            logger.info("truth_social unchanged (HTTP 304 Not Modified), skipping snapshot")
+            logger.info(
+                "truth_social unchanged (HTTP 304 Not Modified), skipping snapshot "
+                "latest_post_created_at=%s age=%s",
+                prev_latest_post_iso or "unknown",
+                _format_age(prev_latest_post_iso, now),
+            )
             return IngestionResult(
                 source=self.name,
                 status="skipped",
                 records_written=0,
                 files_written=[],
-                details={"status_code": 304},
+                details={
+                    "status_code": 304,
+                    "latest_post_created_at": prev_latest_post_iso,
+                },
             )
 
         try:
             payload = response.json()
             parsed = _parse_archive_rows(payload)
+            latest_post_iso = (
+                max(item[1] for item in parsed).isoformat() if parsed else prev_latest_post_iso
+            )
             etag = response.headers.get("ETag")
             last_modified = response.headers.get("Last-Modified")
 
@@ -212,18 +251,29 @@ class TruthSocialConnector:
                 new_state["last_post_id"] = str(prev_last_id)
             elif parsed:
                 new_state["last_post_id"] = str(max(item[0] for item in parsed))
+            if latest_post_iso is not None:
+                new_state["last_post_created_at"] = latest_post_iso
             if etag:
                 new_state["etag"] = etag
             if last_modified:
                 new_state["last_modified"] = last_modified
             state.put_json(self.name, new_state)
-            logger.info("truth_social had no new posts since watermark, skipping write")
+            logger.info(
+                "truth_social had no new posts since watermark, skipping write "
+                "latest_post_created_at=%s age=%s",
+                latest_post_iso or "unknown",
+                _format_age(latest_post_iso, now),
+            )
             return IngestionResult(
                 source=self.name,
                 status="skipped",
                 records_written=0,
                 files_written=[],
-                details={"etag": etag, "last_modified": last_modified},
+                details={
+                    "etag": etag,
+                    "last_modified": last_modified,
+                    "latest_post_created_at": latest_post_iso,
+                },
             )
 
         written_files = [
@@ -235,6 +285,8 @@ class TruthSocialConnector:
             "last_ingested_at": now.isoformat(),
             "record_count": len(matching),
         }
+        if latest_post_iso is not None:
+            new_state["last_post_created_at"] = latest_post_iso
         if etag:
             new_state["etag"] = etag
         if last_modified:
@@ -242,14 +294,20 @@ class TruthSocialConnector:
         state.put_json(self.name, new_state)
 
         logger.info(
-            "truth_social wrote %d records across %d files",
+            "truth_social wrote %d records across %d files latest_post_created_at=%s age=%s",
             len(matching),
             len(written_files),
+            latest_post_iso or "unknown",
+            _format_age(latest_post_iso, now),
         )
         return IngestionResult(
             source=self.name,
             status="success",
             records_written=len(matching),
             files_written=written_files,
-            details={"etag": etag, "last_modified": last_modified},
+            details={
+                "etag": etag,
+                "last_modified": last_modified,
+                "latest_post_created_at": latest_post_iso,
+            },
         )

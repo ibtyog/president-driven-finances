@@ -312,6 +312,13 @@ class MempoolSpaceConnector:
                 },
             )
             total_records += len(buffer)
+            target_blocks = end_height - start_height + 1
+            logger.info(
+                "mempool_space checkpoint: blocks=%d/%d last_block_height=%d",
+                total_records,
+                target_blocks,
+                max_h,
+            )
             buffer = []
 
         while next_height <= end_height:

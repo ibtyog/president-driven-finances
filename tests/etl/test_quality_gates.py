@@ -14,9 +14,14 @@ import pytest
 
 from etl.config import EtlSettings
 from etl.quality import (
+    ExpectationCheck,
     GateResult,
+    TableGateResult,
+    gate_result_from_dict,
+    load_run_stage_result,
     run_bronze_validation,
     run_silver_validation,
+    save_stage_report,
     write_validation_report,
 )
 from etl.quality.gates import _binance_ohlc_valid_mask, _truth_content_or_media_mask
@@ -331,3 +336,271 @@ def test_silver_gate_fails_on_binance_invariants_and_unknown_asset(
     silver_result = run_silver_validation(settings, run_at_utc=run_at)
     assert silver_result.passed is False
     assert any(column in err for err in silver_result.errors)
+
+
+def test_save_stage_report_does_not_overwrite_other_stages_and_merges_by_run_id(
+    synthetic_bronze_dir, tmp_path
+):
+    bronze_dir, run_at = synthetic_bronze_dir
+    settings = _make_settings(bronze_dir, tmp_path)
+    reports_dir = tmp_path / "reports" / "gx"
+
+    bronze_gate = run_bronze_validation(settings, run_at_utc=run_at)
+    assert bronze_gate.passed is True
+
+    bronze_json, bronze_html = save_stage_report(
+        reports_dir,
+        stage="bronze",
+        result=bronze_gate,
+        run_at_utc=run_at,
+        run_id="run-1",
+    )
+    assert bronze_json == reports_dir / "latest_bronze_report.json"
+    assert bronze_html == reports_dir / "latest_bronze_report.html"
+    assert bronze_json.is_file()
+    assert bronze_html.is_file()
+    assert not (reports_dir / "latest_silver_report.json").exists()
+
+    loaded_bronze = load_run_stage_result(reports_dir, run_id="run-1", stage="bronze")
+    assert loaded_bronze == bronze_gate
+    assert load_run_stage_result(reports_dir, run_id="run-2", stage="bronze") is None
+
+    transform_res = run_silver_transform(settings, run_at_utc=run_at)
+    assert transform_res.success is True, transform_res.error
+    silver_gate = run_silver_validation(settings, run_at_utc=run_at)
+    assert silver_gate.passed is True
+
+    latest_json, latest_html = write_validation_report(
+        reports_dir,
+        bronze_result=loaded_bronze,
+        silver_result=silver_gate,
+        quarantine_counts=transform_res.quarantine_row_counts,
+        run_at_utc=run_at,
+    )
+
+    combined_payload = json.loads(latest_json.read_text(encoding="utf-8"))
+    assert combined_payload["overall_passed"] is True
+    assert combined_payload["bronze"]["passed"] is True
+    assert combined_payload["silver"]["passed"] is True
+    assert "gold" not in combined_payload
+
+    combined_html = latest_html.read_text(encoding="utf-8")
+    assert "Bronze Quality Gate" in combined_html
+    assert "Silver Quality Gate" in combined_html
+    assert "Gold Quality Gate" not in combined_html
+    assert "silver_binance_candles" in combined_html
+    assert "bronze_binance" in combined_html
+
+    latest_bronze_payload = json.loads(
+        (reports_dir / "latest_bronze_report.json").read_text(encoding="utf-8")
+    )
+    latest_silver_payload = json.loads(
+        (reports_dir / "latest_silver_report.json").read_text(encoding="utf-8")
+    )
+    assert latest_bronze_payload["bronze"]["passed"] is True
+    assert latest_silver_payload["silver"]["passed"] is True
+
+    bronze_snapshot_before = (reports_dir / "latest_bronze_report.json").read_text(encoding="utf-8")
+    silver_json, silver_html = save_stage_report(
+        reports_dir,
+        stage="silver",
+        result=silver_gate,
+        run_at_utc=run_at,
+        run_id="run-1",
+        quarantine_counts=transform_res.quarantine_row_counts,
+    )
+    assert silver_json == reports_dir / "latest_silver_report.json"
+    assert silver_html.is_file()
+    assert (reports_dir / "latest_bronze_report.json").read_text(encoding="utf-8") == bronze_snapshot_before
+    assert load_run_stage_result(reports_dir, run_id="run-1", stage="silver") == silver_gate
+
+
+def test_stage_report_guards_corrupt_json_and_optional_gold(tmp_path):
+    reports_dir = tmp_path / "reports" / "gx"
+    run_at = datetime(2025, 1, 20, 14, 47, 12, tzinfo=UTC)
+
+    bronze_gate = GateResult(
+        stage="bronze",
+        passed=True,
+        tables=[
+            TableGateResult(
+                table_name="bronze_binance",
+                row_count=5,
+                passed=True,
+                checks=[
+                    ExpectationCheck(
+                        expectation_type="expect_column_to_exist",
+                        column="symbol",
+                        success=True,
+                        severity="critical",
+                        details="passed",
+                    )
+                ],
+            )
+        ],
+        warnings=["minor warning"],
+        errors=[],
+    )
+    gold_gate = GateResult(
+        stage="gold",
+        passed=False,
+        tables=[
+            TableGateResult(
+                table_name="gold_event_market_impact",
+                row_count=0,
+                passed=False,
+                checks=[
+                    ExpectationCheck(
+                        expectation_type="expect_table_row_count_to_be_between",
+                        column=None,
+                        success=False,
+                        severity="critical",
+                        details="failed",
+                    )
+                ],
+            )
+        ],
+        warnings=[],
+        errors=["gold_event_market_impact: empty table"],
+    )
+
+    with pytest.raises(ValueError, match="Unsupported validation stage"):
+        save_stage_report(reports_dir, stage="platinum", result=bronze_gate, run_at_utc=run_at)  # type: ignore[arg-type]
+
+    for bad_run_id in ("../escape", "a/b", r"a\b", "..", "."):
+        with pytest.raises(ValueError, match="Invalid run_id"):
+            save_stage_report(
+                reports_dir,
+                stage="bronze",
+                result=bronze_gate,
+                run_at_utc=run_at,
+                run_id=bad_run_id,
+            )
+        with pytest.raises(ValueError, match="Invalid run_id"):
+            load_run_stage_result(reports_dir, run_id=bad_run_id, stage="bronze")
+
+    with pytest.raises(ValueError, match="Unsupported validation stage"):
+        load_run_stage_result(reports_dir, run_id="run-1", stage="platinum")  # type: ignore[arg-type]
+
+    # Corrupt / malformed / stage-mismatched run snapshots return None cleanly
+    corrupt_dir = reports_dir / "runs" / "corrupt-run"
+    corrupt_dir.mkdir(parents=True)
+    (corrupt_dir / "bronze.json").write_text("{not valid json", encoding="utf-8")
+    assert load_run_stage_result(reports_dir, run_id="corrupt-run", stage="bronze") is None
+
+    (corrupt_dir / "silver.json").write_text(json.dumps({"stage": "silver"}), encoding="utf-8")
+    assert load_run_stage_result(reports_dir, run_id="corrupt-run", stage="silver") is None
+
+    (corrupt_dir / "gold.json").write_text(
+        json.dumps({"stage": "bronze", "passed": True, "tables": [], "warnings": [], "errors": []}),
+        encoding="utf-8",
+    )
+    assert load_run_stage_result(reports_dir, run_id="corrupt-run", stage="gold") is None
+
+    # Round-trip deserialization via gate_result_from_dict
+    assert gate_result_from_dict(
+        {
+            "stage": "gold",
+            "passed": False,
+            "tables": [
+                {
+                    "table_name": "gold_event_market_impact",
+                    "row_count": 0,
+                    "passed": False,
+                    "checks": [
+                        {
+                            "expectation_type": "expect_table_row_count_to_be_between",
+                            "column": None,
+                            "success": False,
+                            "severity": "critical",
+                            "details": "failed",
+                        }
+                    ],
+                }
+            ],
+            "warnings": [],
+            "errors": ["gold_event_market_impact: empty table"],
+        }
+    ) == gold_gate
+
+    # Optional gold_result in write_validation_report
+    latest_json, latest_html = write_validation_report(
+        reports_dir,
+        bronze_result=bronze_gate,
+        silver_result=None,
+        gold_result=gold_gate,
+        quarantine_counts={},
+        run_at_utc=run_at,
+    )
+    payload = json.loads(latest_json.read_text(encoding="utf-8"))
+    assert payload["overall_passed"] is False
+    assert payload["bronze"]["passed"] is True
+    assert payload["gold"]["passed"] is False
+
+    html_text = latest_html.read_text(encoding="utf-8")
+    assert "Gold Quality Gate" in html_text
+    assert "gold_event_market_impact" in html_text
+    assert (reports_dir / "latest_gold_report.json").is_file()
+    assert (reports_dir / "latest_gold_report.html").is_file()
+
+
+def test_write_validation_report_respects_write_stage_reports_and_validates_stage_atomically(
+    tmp_path,
+):
+    reports_dir = tmp_path / "reports" / "gx"
+    run_at = datetime(2025, 1, 20, 14, 47, 12, tzinfo=UTC)
+
+    bronze_gate = GateResult(stage="bronze", passed=True, tables=[], warnings=[], errors=[])
+    silver_gate = GateResult(stage="silver", passed=True, tables=[], warnings=[], errors=[])
+
+    # Pre-seed latest_bronze_report.* with run_id so we can verify write_stage_reports=False leaves it intact
+    bronze_json, bronze_html = save_stage_report(
+        reports_dir,
+        stage="bronze",
+        result=bronze_gate,
+        run_at_utc=run_at,
+        run_id="run-keep",
+    )
+    bronze_json_before = bronze_json.read_text(encoding="utf-8")
+    bronze_html_before = bronze_html.read_text(encoding="utf-8")
+
+    latest_json, latest_html = write_validation_report(
+        reports_dir,
+        bronze_result=bronze_gate,
+        silver_result=silver_gate,
+        quarantine_counts={},
+        run_at_utc=run_at,
+        write_stage_reports=False,
+    )
+    assert latest_json.is_file()
+    assert latest_html.is_file()
+    assert bronze_json.read_text(encoding="utf-8") == bronze_json_before
+    assert bronze_html.read_text(encoding="utf-8") == bronze_html_before
+    assert not (reports_dir / "latest_silver_report.json").exists()
+    assert not (reports_dir / "latest_silver_report.html").exists()
+
+    # Mismatched GateResult.stage must fail atomically before touching latest_report.json
+    latest_before = latest_json.read_text(encoding="utf-8")
+    mismatched_silver = GateResult(stage="bronze", passed=False, tables=[], warnings=[], errors=["bad"])
+    with pytest.raises(ValueError, match="does not match target stage"):
+        write_validation_report(
+            reports_dir,
+            bronze_result=bronze_gate,
+            silver_result=mismatched_silver,
+            quarantine_counts={},
+            run_at_utc=run_at,
+            write_stage_reports=False,
+        )
+    assert latest_json.read_text(encoding="utf-8") == latest_before
+
+    fresh_dir = tmp_path / "fresh_reports"
+    mismatched_bronze = GateResult(stage="silver", passed=False, tables=[], warnings=[], errors=["bad"])
+    with pytest.raises(ValueError, match="does not match target stage"):
+        write_validation_report(
+            fresh_dir,
+            bronze_result=mismatched_bronze,
+            silver_result=None,
+            quarantine_counts={},
+            run_at_utc=run_at,
+        )
+    assert not (fresh_dir / "latest_report.json").exists()
