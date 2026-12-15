@@ -182,6 +182,12 @@ class BinanceConnector:
                     "updated_at": now.isoformat(),
                 },
             )
+            logger.info(
+                "binance checkpoint: symbol=%s date=%s records=%d",
+                symbol,
+                date_str,
+                len(day_rows),
+            )
 
         cursor = start_ms
         while cursor <= max_closed_open_ms:

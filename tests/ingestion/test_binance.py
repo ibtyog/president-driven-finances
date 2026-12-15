@@ -265,3 +265,32 @@ def test_binance_checkpoints_completed_utc_day_before_later_page_fails(tmp_path)
         tmp_path / "bronze" / "binance" / "interval=1m" / "symbol=BTCUSDT" / "date=2026-11-19"
     ).exists()
     assert state.get_json("binance_BTCUSDT_1m")["last_closed_open_time_ms"] == t_d1_b
+
+
+def test_binance_logs_checkpoint_on_day_flush(tmp_path, caplog):
+    now_dt = datetime(2026, 11, 18, 0, 5, 0, tzinfo=UTC)
+    t0 = int(datetime(2026, 11, 18, 0, 0, 0, tzinfo=UTC).timestamp() * 1000)
+    t1 = t0 + 60_000
+
+    storage = BronzeStorage(str(tmp_path / "bronze"))
+    state = StateStore(storage)
+    state.put_json("binance_BTCUSDT_1m", {"last_closed_open_time_ms": t0 - 60_000})
+    settings = IngestionSettings(
+        _env_file=None,
+        storage_uri=str(tmp_path / "bronze"),
+        binance_symbols=["BTCUSDT"],
+        binance_interval="1m",
+        ingestion_lag_minutes=0,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[_kline(t0), _kline(t1)])
+
+    with (
+        caplog.at_level("INFO"),
+        httpx.Client(transport=httpx.MockTransport(handler)) as client,
+    ):
+        res = BinanceConnector().run(storage, state, settings, client, now_fn=lambda: now_dt)
+
+    assert res.status == "success"
+    assert "binance checkpoint: symbol=BTCUSDT date=2026-11-18 records=2" in caplog.text

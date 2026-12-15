@@ -254,3 +254,73 @@ def test_truth_social_upgrade_from_main_state_omits_conditional_headers(tmp_path
     assert "truth_social/date=2026-11-18/posts_" in res.files_written[0]
     assert res.files_written[0].endswith(".parquet")
     assert state.get_json("truth_social")["last_post_id"] == "117634741427255539"
+
+
+def test_truth_social_logs_and_persists_latest_post_created_at(tmp_path, caplog):
+    storage = BronzeStorage(str(tmp_path / "bronze"))
+    state = StateStore(storage)
+    settings = IngestionSettings(
+        _env_file=None,
+        storage_uri=str(tmp_path / "bronze"),
+        backfill_start_date=date(2025, 1, 18),
+    )
+    connector = TruthSocialConnector()
+    expected_iso = "2026-11-18T01:01:45.859000+00:00"
+
+    def fixed_now() -> datetime:
+        return datetime(2026, 11, 18, 4, 31, 45, 859000, tzinfo=UTC)
+
+    mode = "initial_200"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if mode in {"initial_200", "no_new_posts_200"}:
+            return httpx.Response(
+                200,
+                json=SAMPLE_POSTS,
+                headers={"ETag": '"etag-1"', "Last-Modified": "Wed, 18 Nov 2026 05:01:49 GMT"},
+            )
+        return httpx.Response(304)
+
+    with (
+        caplog.at_level("INFO"),
+        httpx.Client(transport=httpx.MockTransport(handler)) as client,
+    ):
+        # 1. Initial 200 OK writes last_post_created_at and logs it
+        res1 = connector.run(storage, state, settings, client, now_fn=fixed_now)
+        assert res1.status == "success"
+        assert res1.details["latest_post_created_at"] == expected_iso
+        assert state.get_json("truth_social")["last_post_created_at"] == expected_iso
+        assert f"latest_post_created_at={expected_iso}" in caplog.text
+        assert "age=3.5h" in caplog.text
+
+        # 2. Subsequent 304 Not Modified reads persisted timestamp and logs it
+        caplog.clear()
+        mode = "not_modified_304"
+        res2 = connector.run(storage, state, settings, client, now_fn=fixed_now)
+        assert res2.status == "skipped"
+        assert res2.details["latest_post_created_at"] == expected_iso
+        assert f"latest_post_created_at={expected_iso}" in caplog.text
+
+        # 3. Legacy state missing last_post_created_at on 304 logs unknown and returns None
+        caplog.clear()
+        state.put_json(
+            "truth_social",
+            {
+                "last_post_id": "117634741427255539",
+                "etag": '"etag-1"',
+                "last_modified": "Wed, 18 Nov 2026 05:01:49 GMT",
+            },
+        )
+        res3 = connector.run(storage, state, settings, client, now_fn=fixed_now)
+        assert res3.status == "skipped"
+        assert res3.details["latest_post_created_at"] is None
+        assert "latest_post_created_at=unknown" in caplog.text
+
+        # 4. 200 OK with no new posts backfills last_post_created_at from payload
+        caplog.clear()
+        mode = "no_new_posts_200"
+        res4 = connector.run(storage, state, settings, client, now_fn=fixed_now)
+        assert res4.status == "skipped"
+        assert res4.details["latest_post_created_at"] == expected_iso
+        assert state.get_json("truth_social")["last_post_created_at"] == expected_iso
+        assert f"latest_post_created_at={expected_iso}" in caplog.text
