@@ -66,7 +66,10 @@ def _effective_run_id(context: AssetExecutionContext) -> str | None:
     if run is not None and getattr(run, "run_id", None):
         run_id = str(run.run_id)
     else:
-        raw_run_id = getattr(context, "run_id", None)
+        try:
+            raw_run_id = getattr(context, "run_id", None)
+        except (dg.DagsterError, AttributeError):
+            raw_run_id = None
         run_id = str(raw_run_id) if raw_run_id else ""
     if not run_id or run_id == "EPHEMERAL":
         return None
@@ -93,7 +96,10 @@ def _resolve_run_at_utc(context: AssetExecutionContext) -> datetime:
     if cached is not None:
         return cached
 
-    instance = getattr(context, "instance", None)
+    try:
+        instance = getattr(context, "instance", None)
+    except (dg.DagsterError, AttributeError):
+        instance = None
     if instance is not None:
         try:
             dagster_run = instance.get_run_by_id(run_id)
@@ -149,17 +155,20 @@ class _DagsterForwardingHandler(logging.Handler):
         self.setFormatter(logging.Formatter("[%(name)s] %(message)s"))
 
     def emit(self, record: logging.LogRecord) -> None:
-        msg = self.format(record)
-        if record.levelno >= logging.CRITICAL:
-            self._context.log.critical(msg)
-        elif record.levelno >= logging.ERROR:
-            self._context.log.error(msg)
-        elif record.levelno >= logging.WARNING:
-            self._context.log.warning(msg)
-        elif record.levelno >= logging.INFO:
-            self._context.log.info(msg)
-        else:
-            self._context.log.debug(msg)
+        try:
+            msg = self.format(record)
+            if record.levelno >= logging.CRITICAL:
+                self._context.log.critical(msg)
+            elif record.levelno >= logging.ERROR:
+                self._context.log.error(msg)
+            elif record.levelno >= logging.WARNING:
+                self._context.log.warning(msg)
+            elif record.levelno >= logging.INFO:
+                self._context.log.info(msg)
+            else:
+                self._context.log.debug(msg)
+        except Exception:  # noqa: BLE001 — stdlib logging.Handler.emit delegates failures to handleError
+            self.handleError(record)
 
 
 @contextmanager
@@ -278,15 +287,6 @@ def bronze_quality_gate(context: AssetExecutionContext) -> dg.MaterializeResult:
     )
     _log_gate(context, gate)
 
-    if not gate.passed:
-        report_json, report_html = write_validation_report(
-            etl_settings.gx_reports_dir,
-            bronze_result=gate,
-            silver_result=None,
-            quarantine_counts={},
-            run_at_utc=run_at,
-        )
-
     stage_json, stage_html = save_stage_report(
         etl_settings.gx_reports_dir,
         stage="bronze",
@@ -296,6 +296,14 @@ def bronze_quality_gate(context: AssetExecutionContext) -> dg.MaterializeResult:
     )
 
     if not gate.passed:
+        report_json, report_html = write_validation_report(
+            etl_settings.gx_reports_dir,
+            bronze_result=gate,
+            silver_result=None,
+            quarantine_counts={},
+            run_at_utc=run_at,
+            write_stage_reports=False,
+        )
         raise dg.Failure(
             description="Bronze quality gate failed: " + "; ".join(gate.errors),
             metadata={
@@ -349,6 +357,7 @@ def silver_dbt_models(context: AssetExecutionContext):
             quarantine_counts=transform.quarantine_row_counts,
             run_at_utc=run_at,
             transform_error=error_msg,
+            write_stage_reports=False,
         )
         raise dg.Failure(
             description=error_msg,
@@ -418,6 +427,7 @@ def silver_quality_gate(context: AssetExecutionContext) -> dg.MaterializeResult:
         silver_result=silver_gate,
         quarantine_counts=quarantine_counts,
         run_at_utc=run_at,
+        write_stage_reports=False,
     )
     stage_json, stage_html = save_stage_report(
         etl_settings.gx_reports_dir,

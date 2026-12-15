@@ -542,3 +542,65 @@ def test_stage_report_guards_corrupt_json_and_optional_gold(tmp_path):
     assert "gold_event_market_impact" in html_text
     assert (reports_dir / "latest_gold_report.json").is_file()
     assert (reports_dir / "latest_gold_report.html").is_file()
+
+
+def test_write_validation_report_respects_write_stage_reports_and_validates_stage_atomically(
+    tmp_path,
+):
+    reports_dir = tmp_path / "reports" / "gx"
+    run_at = datetime(2025, 1, 20, 14, 47, 12, tzinfo=UTC)
+
+    bronze_gate = GateResult(stage="bronze", passed=True, tables=[], warnings=[], errors=[])
+    silver_gate = GateResult(stage="silver", passed=True, tables=[], warnings=[], errors=[])
+
+    # Pre-seed latest_bronze_report.* with run_id so we can verify write_stage_reports=False leaves it intact
+    bronze_json, bronze_html = save_stage_report(
+        reports_dir,
+        stage="bronze",
+        result=bronze_gate,
+        run_at_utc=run_at,
+        run_id="run-keep",
+    )
+    bronze_json_before = bronze_json.read_text(encoding="utf-8")
+    bronze_html_before = bronze_html.read_text(encoding="utf-8")
+
+    latest_json, latest_html = write_validation_report(
+        reports_dir,
+        bronze_result=bronze_gate,
+        silver_result=silver_gate,
+        quarantine_counts={},
+        run_at_utc=run_at,
+        write_stage_reports=False,
+    )
+    assert latest_json.is_file()
+    assert latest_html.is_file()
+    assert bronze_json.read_text(encoding="utf-8") == bronze_json_before
+    assert bronze_html.read_text(encoding="utf-8") == bronze_html_before
+    assert not (reports_dir / "latest_silver_report.json").exists()
+    assert not (reports_dir / "latest_silver_report.html").exists()
+
+    # Mismatched GateResult.stage must fail atomically before touching latest_report.json
+    latest_before = latest_json.read_text(encoding="utf-8")
+    mismatched_silver = GateResult(stage="bronze", passed=False, tables=[], warnings=[], errors=["bad"])
+    with pytest.raises(ValueError, match="does not match target stage"):
+        write_validation_report(
+            reports_dir,
+            bronze_result=bronze_gate,
+            silver_result=mismatched_silver,
+            quarantine_counts={},
+            run_at_utc=run_at,
+            write_stage_reports=False,
+        )
+    assert latest_json.read_text(encoding="utf-8") == latest_before
+
+    fresh_dir = tmp_path / "fresh_reports"
+    mismatched_bronze = GateResult(stage="silver", passed=False, tables=[], warnings=[], errors=["bad"])
+    with pytest.raises(ValueError, match="does not match target stage"):
+        write_validation_report(
+            fresh_dir,
+            bronze_result=mismatched_bronze,
+            silver_result=None,
+            quarantine_counts={},
+            run_at_utc=run_at,
+        )
+    assert not (fresh_dir / "latest_report.json").exists()

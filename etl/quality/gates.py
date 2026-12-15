@@ -132,9 +132,9 @@ class TableGateResult:
 
 @dataclass
 class GateResult:
-    """Aggregated validation outcome for a Bronze or Silver gate run."""
+    """Aggregated validation outcome for a Bronze, Silver, or Gold gate run."""
 
-    stage: Literal["bronze", "silver"]
+    stage: Literal["bronze", "silver", "gold"]
     passed: bool
     tables: list[TableGateResult] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)

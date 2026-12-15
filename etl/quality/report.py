@@ -122,7 +122,7 @@ def gate_result_from_dict(data: dict[str, Any]) -> GateResult:
     warnings = _require_str_list(data.get("warnings", []), "warnings")
     errors = _require_str_list(data.get("errors", []), "errors")
     return GateResult(
-        stage=stage,  # type: ignore[arg-type]
+        stage=stage,
         passed=passed,
         tables=tables,
         warnings=warnings,
@@ -382,8 +382,20 @@ def write_validation_report(
     run_at_utc: datetime,
     transform_error: str | None = None,
     gold_result: GateResult | None = None,
+    write_stage_reports: bool = True,
 ) -> tuple[Path, Path]:
-    """Write timestamped JSON, latest_report.{json,html}, and per-stage latest_<stage>_report.{json,html}."""
+    """Write timestamped JSON, latest_report.{json,html}, and optionally per-stage reports."""
+    stage_entries: tuple[tuple[StageName, GateResult | None], ...] = (
+        ("bronze", bronze_result),
+        ("silver", silver_result),
+        ("gold", gold_result),
+    )
+    for stage_name, stage_result in stage_entries:
+        if stage_result is not None and stage_result.stage != stage_name:
+            raise ValueError(
+                f"GateResult stage {stage_result.stage!r} does not match target stage {stage_name!r}"
+            )
+
     out_dir = Path(reports_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     run_at = _utc_iso(run_at_utc)
@@ -423,18 +435,15 @@ def write_validation_report(
         encoding="utf-8",
     )
 
-    for stage_name, stage_result in (
-        ("bronze", bronze_result),
-        ("silver", silver_result),
-        ("gold", gold_result),
-    ):
-        if stage_result is not None:
-            save_stage_report(
-                out_dir,
-                stage=stage_name,  # type: ignore[arg-type]
-                result=stage_result,
-                run_at_utc=run_at,
-                quarantine_counts=quarantine_counts if stage_name == "silver" else None,
-            )
+    if write_stage_reports:
+        for stage_name, stage_result in stage_entries:
+            if stage_result is not None:
+                save_stage_report(
+                    out_dir,
+                    stage=stage_name,
+                    result=stage_result,
+                    run_at_utc=run_at,
+                    quarantine_counts=quarantine_counts if stage_name == "silver" else None,
+                )
 
     return latest_json_path, latest_html_path

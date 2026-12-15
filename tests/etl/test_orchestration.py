@@ -616,6 +616,15 @@ def test_silver_only_job_preserves_bronze_and_silver_reports_without_overwriting
     assert Path(bronze_meta["report_json"].value) == paths["reports"] / "latest_bronze_report.json"
     assert Path(bronze_meta["report_html"].value) == paths["reports"] / "latest_bronze_report.html"
 
+    bronze_stage_payload = json.loads(
+        (paths["reports"] / "latest_bronze_report.json").read_text(encoding="utf-8")
+    )
+    silver_stage_payload = json.loads(
+        (paths["reports"] / "latest_silver_report.json").read_text(encoding="utf-8")
+    )
+    assert bronze_stage_payload.get("run_id") == result.run_id
+    assert silver_stage_payload.get("run_id") == result.run_id
+
 
 def test_dagster_run_uses_consistent_cutoff_across_30m_boundary(
     synthetic_bronze_dir: tuple[Path, datetime],
@@ -827,3 +836,51 @@ def test_resolve_run_at_utc_reads_persisted_run_tag_across_processes(
     assert observed["bronze_validation"] == [first_ts]
     assert observed["silver_transform"] == [first_ts]
     assert observed["silver_validation"] == [first_ts]
+
+
+def test_dagster_forwarding_handler_and_context_access_guards() -> None:
+    import etl.orchestration.definitions as orch_defs
+
+    class _FailingLog:
+        def info(self, _msg: str) -> None:
+            raise RuntimeError("boom")
+
+    class _BrokenContext:
+        log = _FailingLog()
+
+        @property
+        def run(self) -> Any:
+            raise dg.DagsterError("no run")
+
+        @property
+        def run_id(self) -> str:
+            raise dg.DagsterError("no run_id")
+
+        @property
+        def instance(self) -> Any:
+            raise dg.DagsterError("no instance")
+
+    ctx: Any = _BrokenContext()
+    assert orch_defs._effective_run_id(ctx) is None
+
+    class _RunIdOnlyContext:
+        @property
+        def run(self) -> Any:
+            raise dg.DagsterError("no run")
+
+        run_id = "run-guard-1"
+
+        @property
+        def instance(self) -> Any:
+            raise dg.DagsterError("no instance")
+
+    orch_defs._RUN_CLOCK_CACHE.clear()
+    resolved = orch_defs._resolve_run_at_utc(_RunIdOnlyContext())  # type: ignore[arg-type]
+    assert resolved.tzinfo == UTC
+
+    handled: list[logging.LogRecord] = []
+    handler = orch_defs._DagsterForwardingHandler(ctx)
+    handler.handleError = lambda record: handled.append(record)  # type: ignore[method-assign]
+    rec = logging.LogRecord("ingestion.test", logging.INFO, __file__, 1, "hello", (), None)
+    handler.emit(rec)
+    assert handled == [rec]
