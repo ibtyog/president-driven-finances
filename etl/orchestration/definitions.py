@@ -1,6 +1,7 @@
 """Dagster asset graph, jobs, schedule, and failure sensor for Bronze -> Silver ETL."""
 
 import logging
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
@@ -16,8 +17,10 @@ from etl.config import EtlSettings
 from etl.orchestration.config import OrchestrationSettings
 from etl.quality import (
     GateResult,
+    load_run_stage_result,
     run_bronze_validation,
     run_silver_validation,
+    save_stage_report,
     write_validation_report,
 )
 from etl.transform import QUARANTINE_MODELS, SILVER_MODELS, run_silver_transform
@@ -39,8 +42,95 @@ _BRONZE_RETRY_POLICY = dg.RetryPolicy(
 _SILVER_RETRY_POLICY = dg.RetryPolicy(max_retries=1, delay=15)
 
 
+_RUN_CLOCK_TAG = "pdf/run_at_utc"
+_RUN_CLOCK_CACHE_MAX_SIZE = 256
+_RUN_CLOCK_CACHE: dict[str, datetime] = {}
+_RUN_CLOCK_LOCK = threading.Lock()
+
+
 def _utcnow() -> datetime:
     return datetime.now(UTC)
+
+
+def _normalize_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _effective_run_id(context: AssetExecutionContext) -> str | None:
+    try:
+        run = context.run
+    except (dg.DagsterError, AttributeError):
+        run = None
+    if run is not None and getattr(run, "run_id", None):
+        run_id = str(run.run_id)
+    else:
+        raw_run_id = getattr(context, "run_id", None)
+        run_id = str(raw_run_id) if raw_run_id else ""
+    if not run_id or run_id == "EPHEMERAL":
+        return None
+    return run_id
+
+
+def _cache_run_clock(run_id: str, run_at: datetime) -> None:
+    with _RUN_CLOCK_LOCK:
+        if run_id in _RUN_CLOCK_CACHE:
+            _RUN_CLOCK_CACHE.pop(run_id)
+        elif len(_RUN_CLOCK_CACHE) >= _RUN_CLOCK_CACHE_MAX_SIZE:
+            _RUN_CLOCK_CACHE.pop(next(iter(_RUN_CLOCK_CACHE)))
+        _RUN_CLOCK_CACHE[run_id] = run_at
+
+
+def _resolve_run_at_utc(context: AssetExecutionContext) -> datetime:
+    """Return a single UTC timestamp shared by all steps in the same Dagster run."""
+    run_id = _effective_run_id(context)
+    if run_id is None:
+        return _normalize_utc(_utcnow())
+
+    with _RUN_CLOCK_LOCK:
+        cached = _RUN_CLOCK_CACHE.get(run_id)
+    if cached is not None:
+        return cached
+
+    instance = getattr(context, "instance", None)
+    if instance is not None:
+        try:
+            dagster_run = instance.get_run_by_id(run_id)
+        except (dg.DagsterError, AttributeError, RuntimeError, OSError):
+            dagster_run = None
+        if dagster_run is not None:
+            raw_tag = (getattr(dagster_run, "tags", None) or {}).get(_RUN_CLOCK_TAG)
+            if isinstance(raw_tag, str) and raw_tag:
+                try:
+                    parsed = _normalize_utc(datetime.fromisoformat(raw_tag))
+                    _cache_run_clock(run_id, parsed)
+                    return parsed
+                except ValueError:
+                    pass
+
+    run_at = _normalize_utc(_utcnow())
+    _cache_run_clock(run_id, run_at)
+    if instance is not None:
+        try:
+            instance.add_run_tags(run_id, {_RUN_CLOCK_TAG: run_at.isoformat()})
+        except (dg.DagsterError, AttributeError, RuntimeError, OSError):
+            logger.debug(
+                "Unable to persist %s tag for run_id=%s",
+                _RUN_CLOCK_TAG,
+                run_id,
+                exc_info=True,
+            )
+    return run_at
+
+
+def _load_bronze_result_for_run(
+    reports_dir: Path | str,
+    run_id: str | None,
+) -> GateResult | None:
+    if run_id is None:
+        return None
+    return load_run_stage_result(reports_dir, run_id=run_id, stage="bronze")
 
 
 def _log_gate(context: AssetExecutionContext, gate: GateResult) -> None:
@@ -178,7 +268,8 @@ def bronze_quality_gate(context: AssetExecutionContext) -> dg.MaterializeResult:
     """Run Great Expectations Bronze validation gate before Silver transforms."""
     etl_settings = EtlSettings()
     orch_settings = OrchestrationSettings()
-    run_at = _utcnow()
+    run_id = _effective_run_id(context)
+    run_at = _resolve_run_at_utc(context)
 
     gate = run_bronze_validation(
         etl_settings,
@@ -195,6 +286,16 @@ def bronze_quality_gate(context: AssetExecutionContext) -> dg.MaterializeResult:
             quarantine_counts={},
             run_at_utc=run_at,
         )
+
+    stage_json, stage_html = save_stage_report(
+        etl_settings.gx_reports_dir,
+        stage="bronze",
+        result=gate,
+        run_at_utc=run_at,
+        run_id=run_id,
+    )
+
+    if not gate.passed:
         raise dg.Failure(
             description="Bronze quality gate failed: " + "; ".join(gate.errors),
             metadata={
@@ -202,6 +303,8 @@ def bronze_quality_gate(context: AssetExecutionContext) -> dg.MaterializeResult:
                 "warnings": gate.warnings,
                 "report_json": str(report_json),
                 "report_html": str(report_html),
+                "stage_report_json": str(stage_json),
+                "stage_report_html": str(stage_html),
             },
         )
 
@@ -210,6 +313,8 @@ def bronze_quality_gate(context: AssetExecutionContext) -> dg.MaterializeResult:
             "passed": True,
             "tables_checked": len(gate.tables),
             "warnings": len(gate.warnings),
+            "report_json": str(stage_json),
+            "report_html": str(stage_html),
         }
     )
 
@@ -230,14 +335,16 @@ def bronze_quality_gate(context: AssetExecutionContext) -> dg.MaterializeResult:
 def silver_dbt_models(context: AssetExecutionContext):
     """Run dbt-duckdb seed/run to materialize all Silver and Quarantine Parquet tables."""
     etl_settings = EtlSettings()
-    run_at = _utcnow()
+    run_id = _effective_run_id(context)
+    run_at = _resolve_run_at_utc(context)
     transform = run_silver_transform(etl_settings, run_at_utc=run_at)
 
     if not transform.success:
         error_msg = transform.error or "Silver dbt transform failed"
+        bronze_result = _load_bronze_result_for_run(etl_settings.gx_reports_dir, run_id)
         report_json, report_html = write_validation_report(
             etl_settings.gx_reports_dir,
-            bronze_result=None,
+            bronze_result=bronze_result,
             silver_result=None,
             quarantine_counts=transform.quarantine_row_counts,
             run_at_utc=run_at,
@@ -293,7 +400,8 @@ def silver_quality_gate(context: AssetExecutionContext) -> dg.MaterializeResult:
     """Run Great Expectations Silver validation gate and write JSON/HTML reports."""
     etl_settings = EtlSettings()
     orch_settings = OrchestrationSettings()
-    run_at = _utcnow()
+    run_id = _effective_run_id(context)
+    run_at = _resolve_run_at_utc(context)
 
     silver_gate = run_silver_validation(
         etl_settings,
@@ -302,13 +410,25 @@ def silver_quality_gate(context: AssetExecutionContext) -> dg.MaterializeResult:
     )
     _log_gate(context, silver_gate)
     quarantine_counts = _read_quarantine_counts(etl_settings.quarantine_uri)
+    bronze_result = _load_bronze_result_for_run(etl_settings.gx_reports_dir, run_id)
 
     report_json, report_html = write_validation_report(
         etl_settings.gx_reports_dir,
-        bronze_result=None,
+        bronze_result=bronze_result,
         silver_result=silver_gate,
         quarantine_counts=quarantine_counts,
         run_at_utc=run_at,
+    )
+    stage_json, stage_html = save_stage_report(
+        etl_settings.gx_reports_dir,
+        stage="silver",
+        result=silver_gate,
+        run_at_utc=run_at,
+        run_id=run_id,
+        quarantine_counts=quarantine_counts,
+    )
+    overall_passed = silver_gate.passed and (
+        bronze_result.passed if bronze_result is not None else True
     )
 
     if not silver_gate.passed:
@@ -320,15 +440,19 @@ def silver_quality_gate(context: AssetExecutionContext) -> dg.MaterializeResult:
                 "warnings": silver_gate.warnings,
                 "report_json": str(report_json),
                 "report_html": str(report_html),
+                "stage_report_json": str(stage_json),
+                "stage_report_html": str(stage_html),
                 "quarantine_counts": quarantine_counts,
             },
         )
 
     return dg.MaterializeResult(
         metadata={
-            "overall_passed": True,
+            "overall_passed": overall_passed,
             "report_json": str(report_json),
             "report_html": str(report_html),
+            "stage_report_json": str(stage_json),
+            "stage_report_html": str(stage_html),
             "quarantine_counts": quarantine_counts,
         }
     )

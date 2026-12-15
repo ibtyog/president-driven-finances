@@ -15,13 +15,17 @@ from dagster._core.events import DagsterEvent, RunFailureReason
 from dagster._core.storage.dagster_run import DagsterRun, DagsterRunStatus
 from dagster._utils.error import SerializableErrorInfo
 
+from etl.config import EtlSettings
 from etl.orchestration import defs
 from etl.orchestration.definitions import (
     bronze_binance,
     bronze_mempool_space,
     bronze_truth_social,
     pipeline_failure_sensor,
+    silver_quality_gate,
 )
+from etl.quality import GateResult, save_stage_report
+from etl.transform import run_silver_transform
 
 
 def _set_orchestration_env(
@@ -569,3 +573,257 @@ def test_bronze_truth_social_exposes_latest_post_created_at_metadata_and_log(
             "latest_post_created_at=" in msg and expected_latest_iso in msg
             for msg in info_messages
         )
+
+
+def test_silver_only_job_preserves_bronze_and_silver_reports_without_overwriting(
+    synthetic_bronze_dir: tuple[Path, datetime],
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    import etl.orchestration.definitions as orch_defs
+
+    bronze_dir, fixed_run_at = synthetic_bronze_dir
+    paths = _set_orchestration_env(monkeypatch, bronze_dir=bronze_dir, tmp_path=tmp_path)
+    monkeypatch.setattr(orch_defs, "_utcnow", lambda: fixed_run_at)
+
+    job = defs.resolve_job_def("silver_only_job")
+    result = job.execute_in_process()
+    assert result.success is True
+
+    expected_files = (
+        "latest_bronze_report.json",
+        "latest_bronze_report.html",
+        "latest_silver_report.json",
+        "latest_silver_report.html",
+        "latest_report.json",
+        "latest_report.html",
+    )
+    for filename in expected_files:
+        assert (paths["reports"] / filename).is_file(), f"Missing {filename}"
+
+    payload = json.loads((paths["reports"] / "latest_report.json").read_text(encoding="utf-8"))
+    assert payload["overall_passed"] is True
+    assert payload["bronze"] is not None
+    assert payload["bronze"]["passed"] is True
+    assert payload["silver"] is not None
+    assert payload["silver"]["passed"] is True
+
+    bronze_mats = result.asset_materializations_for_node("bronze_quality_gate")
+    assert len(bronze_mats) == 1
+    bronze_meta = bronze_mats[0].metadata
+    assert "report_json" in bronze_meta
+    assert "report_html" in bronze_meta
+    assert Path(bronze_meta["report_json"].value) == paths["reports"] / "latest_bronze_report.json"
+    assert Path(bronze_meta["report_html"].value) == paths["reports"] / "latest_bronze_report.html"
+
+
+def test_dagster_run_uses_consistent_cutoff_across_30m_boundary(
+    synthetic_bronze_dir: tuple[Path, datetime],
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    import etl.orchestration.definitions as orch_defs
+
+    bronze_dir, _ = synthetic_bronze_dir
+    _set_orchestration_env(monkeypatch, bronze_dir=bronze_dir, tmp_path=tmp_path)
+
+    first_ts = datetime(2025, 1, 20, 12, 29, 55, tzinfo=UTC)
+    later_ts = datetime(2025, 1, 20, 12, 30, 5, tzinfo=UTC)
+    clock_calls = 0
+
+    def _advancing_utcnow() -> datetime:
+        nonlocal clock_calls
+        clock_calls += 1
+        return first_ts if clock_calls == 1 else later_ts
+
+    monkeypatch.setattr(orch_defs, "_utcnow", _advancing_utcnow)
+
+    observed: dict[str, list[datetime]] = {
+        "bronze_validation": [],
+        "silver_transform": [],
+        "silver_validation": [],
+    }
+    orig_bronze_val = orch_defs.run_bronze_validation
+    orig_silver_tx = orch_defs.run_silver_transform
+    orig_silver_val = orch_defs.run_silver_validation
+
+    def _spy_bronze_val(settings: EtlSettings, *, run_at_utc: datetime, **kwargs: Any) -> Any:
+        observed["bronze_validation"].append(run_at_utc)
+        return orig_bronze_val(settings, run_at_utc=run_at_utc, **kwargs)
+
+    def _spy_silver_tx(settings: EtlSettings, *, run_at_utc: datetime, **kwargs: Any) -> Any:
+        observed["silver_transform"].append(run_at_utc)
+        return orig_silver_tx(settings, run_at_utc=run_at_utc, **kwargs)
+
+    def _spy_silver_val(settings: EtlSettings, *, run_at_utc: datetime, **kwargs: Any) -> Any:
+        observed["silver_validation"].append(run_at_utc)
+        return orig_silver_val(settings, run_at_utc=run_at_utc, **kwargs)
+
+    monkeypatch.setattr(orch_defs, "run_bronze_validation", _spy_bronze_val)
+    monkeypatch.setattr(orch_defs, "run_silver_transform", _spy_silver_tx)
+    monkeypatch.setattr(orch_defs, "run_silver_validation", _spy_silver_val)
+
+    job = defs.resolve_job_def("silver_only_job")
+    result = job.execute_in_process()
+    assert result.success is True
+
+    assert observed["bronze_validation"] == [first_ts]
+    assert observed["silver_transform"] == [first_ts]
+    assert observed["silver_validation"] == [first_ts]
+
+    settings = EtlSettings()
+    cutoffs = {
+        settings.upper_cutoff_utc(observed["bronze_validation"][0]),
+        settings.upper_cutoff_utc(observed["silver_transform"][0]),
+        settings.upper_cutoff_utc(observed["silver_validation"][0]),
+    }
+    assert cutoffs == {datetime(2025, 1, 20, 11, 0, 0, tzinfo=UTC)}
+
+
+def test_standalone_silver_gate_does_not_contaminate_or_delete_bronze_report(
+    synthetic_bronze_dir: tuple[Path, datetime],
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    import etl.orchestration.definitions as orch_defs
+
+    bronze_dir, fixed_run_at = synthetic_bronze_dir
+    paths = _set_orchestration_env(monkeypatch, bronze_dir=bronze_dir, tmp_path=tmp_path)
+    monkeypatch.setattr(orch_defs, "_utcnow", lambda: fixed_run_at)
+
+    transform = run_silver_transform(EtlSettings(), run_at_utc=fixed_run_at)
+    assert transform.success is True
+
+    old_bronze_gate = GateResult(
+        stage="bronze",
+        passed=True,
+        tables=[],
+        warnings=["seeded-old-run-warning"],
+        errors=[],
+    )
+    bronze_json, bronze_html = save_stage_report(
+        paths["reports"],
+        stage="bronze",
+        result=old_bronze_gate,
+        run_at_utc=fixed_run_at - timedelta(hours=1),
+        run_id="old-run",
+    )
+    original_bronze_text = bronze_json.read_text(encoding="utf-8")
+
+    result = dg.materialize([silver_quality_gate])
+    assert result.success is True
+    assert result.run_id != "old-run"
+
+    assert bronze_json.is_file()
+    assert bronze_html.is_file()
+    assert bronze_json.read_text(encoding="utf-8") == original_bronze_text
+
+    latest_silver_json = paths["reports"] / "latest_silver_report.json"
+    assert latest_silver_json.is_file()
+    silver_payload = json.loads(latest_silver_json.read_text(encoding="utf-8"))
+    assert silver_payload["silver"]["passed"] is True
+    assert silver_payload.get("run_id") == result.run_id
+    assert (paths["reports"] / "runs" / result.run_id / "silver.json").is_file()
+
+    latest_json = paths["reports"] / "latest_report.json"
+    assert latest_json.is_file()
+    payload = json.loads(latest_json.read_text(encoding="utf-8"))
+    assert payload["bronze"] is None
+    assert payload["silver"] is not None
+    assert payload["silver"]["passed"] is True
+    assert payload["overall_passed"] is True
+
+
+def test_silver_transform_failure_preserves_bronze_pass_in_failure_report(
+    synthetic_bronze_dir: tuple[Path, datetime],
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    import etl.orchestration.definitions as orch_defs
+    from etl.transform import TransformResult
+
+    bronze_dir, fixed_run_at = synthetic_bronze_dir
+    paths = _set_orchestration_env(monkeypatch, bronze_dir=bronze_dir, tmp_path=tmp_path)
+    monkeypatch.setattr(orch_defs, "_utcnow", lambda: fixed_run_at)
+    monkeypatch.setattr(orch_defs.silver_dbt_models.op, "_retry_policy", dg.RetryPolicy(max_retries=0))
+    monkeypatch.setattr(
+        orch_defs,
+        "run_silver_transform",
+        lambda _settings, *, run_at_utc: TransformResult(
+            success=False,
+            silver_files={},
+            quarantine_files={},
+            silver_row_counts={},
+            quarantine_row_counts={},
+            error="simulated dbt failure",
+        ),
+    )
+
+    job = defs.resolve_job_def("silver_only_job")
+    result = job.execute_in_process(raise_on_error=False)
+    assert result.success is False
+
+    latest_json = paths["reports"] / "latest_report.json"
+    assert latest_json.is_file()
+    payload = json.loads(latest_json.read_text(encoding="utf-8"))
+    assert payload["overall_passed"] is False
+    assert payload["transform_error"] == "simulated dbt failure"
+    assert payload["bronze"] is not None
+    assert payload["bronze"]["passed"] is True
+    assert payload["silver"] is None
+
+
+def test_resolve_run_at_utc_reads_persisted_run_tag_across_processes(
+    synthetic_bronze_dir: tuple[Path, datetime],
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    import etl.orchestration.definitions as orch_defs
+
+    bronze_dir, _ = synthetic_bronze_dir
+    _set_orchestration_env(monkeypatch, bronze_dir=bronze_dir, tmp_path=tmp_path)
+
+    first_ts = datetime(2025, 1, 20, 12, 29, 55, tzinfo=UTC)
+    later_ts = datetime(2025, 1, 20, 12, 30, 5, tzinfo=UTC)
+    clock_calls = 0
+
+    def _advancing_utcnow() -> datetime:
+        nonlocal clock_calls
+        clock_calls += 1
+        return first_ts if clock_calls == 1 else later_ts
+
+    monkeypatch.setattr(orch_defs, "_utcnow", _advancing_utcnow)
+
+    observed: dict[str, list[datetime]] = {
+        "bronze_validation": [],
+        "silver_transform": [],
+        "silver_validation": [],
+    }
+    orig_bronze_val = orch_defs.run_bronze_validation
+    orig_silver_tx = orch_defs.run_silver_transform
+    orig_silver_val = orch_defs.run_silver_validation
+
+    def _spy_bronze_val(settings: EtlSettings, *, run_at_utc: datetime, **kwargs: Any) -> Any:
+        observed["bronze_validation"].append(run_at_utc)
+        return orig_bronze_val(settings, run_at_utc=run_at_utc, **kwargs)
+
+    def _spy_silver_tx(settings: EtlSettings, *, run_at_utc: datetime, **kwargs: Any) -> Any:
+        observed["silver_transform"].append(run_at_utc)
+        # Simulate fresh subprocess between steps: clear in-memory cache
+        orch_defs._RUN_CLOCK_CACHE.clear()
+        return orig_silver_tx(settings, run_at_utc=run_at_utc, **kwargs)
+
+    def _spy_silver_val(settings: EtlSettings, *, run_at_utc: datetime, **kwargs: Any) -> Any:
+        observed["silver_validation"].append(run_at_utc)
+        return orig_silver_val(settings, run_at_utc=run_at_utc, **kwargs)
+
+    monkeypatch.setattr(orch_defs, "run_bronze_validation", _spy_bronze_val)
+    monkeypatch.setattr(orch_defs, "run_silver_transform", _spy_silver_tx)
+    monkeypatch.setattr(orch_defs, "run_silver_validation", _spy_silver_val)
+
+    job = defs.resolve_job_def("silver_only_job")
+    result = job.execute_in_process()
+    assert result.success is True
+    assert observed["bronze_validation"] == [first_ts]
+    assert observed["silver_transform"] == [first_ts]
+    assert observed["silver_validation"] == [first_ts]
