@@ -346,3 +346,226 @@ def test_failure_sensor_posts_webhook_and_swallows_delivery_errors(
 
         monkeypatch.setattr(httpx, "post", _failing_post)
         pipeline_failure_sensor(ctx)
+
+
+def test_bronze_asset_forwards_rate_limit_warnings_and_checkpoints_to_dagster_log(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    import etl.orchestration.definitions as orch_defs
+    from ingestion.sources.binance import BinanceConnector as RealBinanceConnector
+
+    bronze_dir = tmp_path / "bronze"
+    now = datetime.now(UTC).replace(second=0, microsecond=0)
+    start_date = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+    start_dt = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=UTC)
+    kline_1_open_ms = int((start_dt + timedelta(hours=1)).timestamp() * 1000)
+    kline_2_open_ms = kline_1_open_ms + 60_000
+
+    _set_orchestration_env(
+        monkeypatch,
+        bronze_dir=bronze_dir,
+        tmp_path=tmp_path,
+        backfill_start_date=start_date,
+        binance_symbols="BTCUSDT",
+    )
+    monkeypatch.setattr(
+        orch_defs,
+        "BinanceConnector",
+        lambda: RealBinanceConnector(sleep_fn=lambda _seconds: None),
+    )
+
+    def _kline_row(open_ms: int) -> list[Any]:
+        return [
+            open_ms,
+            "100000.00",
+            "100100.00",
+            "99900.00",
+            "100050.00",
+            "5.00",
+            open_ms + 59_999,
+            "500000.00",
+            42,
+            "2.50",
+            "250000.00",
+            "0",
+        ]
+
+    state = {"phase": 0, "calls": 0}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        state["calls"] += 1
+        if state["phase"] == 2:
+            return httpx.Response(400, json={"code": -1100, "msg": "simulated failure"})
+        if state["calls"] == 1:
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "0"},
+                json={"code": -1003, "msg": "Too many requests"},
+            )
+        row = _kline_row(kline_1_open_ms if state["phase"] == 0 else kline_2_open_ms)
+        return httpx.Response(200, json=[row])
+
+    ingestion_logger = logging.getLogger("ingestion")
+    prev_level = ingestion_logger.level
+    ingestion_logger.setLevel(logging.WARNING)
+
+    def _dagster_log_entries(instance: dg.DagsterInstance, run_id: str) -> list[tuple[int, str]]:
+        records = instance.event_log_storage.get_records_for_run(run_id).records
+        return [
+            (r.event_log_entry.level, r.event_log_entry.user_message)
+            for r in records
+            if r.event_log_entry.dagster_event_type is None
+        ]
+
+    try:
+        with dg.instance_for_test() as instance:
+            client = httpx.Client(transport=httpx.MockTransport(_handler))
+            try:
+                res1 = dg.materialize(
+                    [bronze_binance],
+                    resources={"http_client": client},
+                    instance=instance,
+                )
+            finally:
+                client.close()
+
+            assert res1.success is True
+            entries1 = _dagster_log_entries(instance, res1.run_id)
+            warn1 = [
+                msg
+                for lvl, msg in entries1
+                if lvl == logging.WARNING and "429" in msg and "rate-limit" in msg
+            ]
+            ckpt1 = [
+                msg
+                for lvl, msg in entries1
+                if lvl == logging.INFO and "binance checkpoint:" in msg
+            ]
+            assert len(warn1) == 1
+            assert len(ckpt1) == 1
+            assert not any(
+                type(h).__name__ == "_DagsterForwardingHandler" for h in ingestion_logger.handlers
+            )
+            assert ingestion_logger.level == logging.WARNING
+
+            # Second materialization: verify no handler leak and no duplicate log lines.
+            state["phase"] = 1
+            state["calls"] = 0
+            client2 = httpx.Client(transport=httpx.MockTransport(_handler))
+            try:
+                res2 = dg.materialize(
+                    [bronze_binance],
+                    resources={"http_client": client2},
+                    instance=instance,
+                )
+            finally:
+                client2.close()
+
+            assert res2.success is True
+            entries2 = _dagster_log_entries(instance, res2.run_id)
+            warn2 = [
+                msg
+                for lvl, msg in entries2
+                if lvl == logging.WARNING and "429" in msg and "rate-limit" in msg
+            ]
+            ckpt2 = [
+                msg
+                for lvl, msg in entries2
+                if lvl == logging.INFO and "binance checkpoint:" in msg
+            ]
+            assert len(warn2) == 1
+            assert len(ckpt2) == 1
+            assert not any(
+                type(h).__name__ == "_DagsterForwardingHandler" for h in ingestion_logger.handlers
+            )
+            assert ingestion_logger.level == logging.WARNING
+
+            # Simulated failure: verify handler and level are still cleaned up.
+            monkeypatch.setattr(bronze_binance.op, "_retry_policy", dg.RetryPolicy(max_retries=0))
+            state["phase"] = 2
+            state["calls"] = 0
+            client3 = httpx.Client(transport=httpx.MockTransport(_handler))
+            try:
+                res_fail = dg.materialize(
+                    [bronze_binance],
+                    resources={"http_client": client3},
+                    instance=instance,
+                    raise_on_error=False,
+                )
+            finally:
+                client3.close()
+
+            assert res_fail.success is False
+            assert not any(
+                type(h).__name__ == "_DagsterForwardingHandler" for h in ingestion_logger.handlers
+            )
+            assert ingestion_logger.level == logging.WARNING
+    finally:
+        ingestion_logger.setLevel(prev_level)
+
+
+def test_bronze_truth_social_exposes_latest_post_created_at_metadata_and_log(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    bronze_dir = tmp_path / "bronze"
+    now = datetime.now(UTC).replace(second=0, microsecond=0)
+    start_date = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+    start_dt = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=UTC)
+    expected_latest_dt = start_dt + timedelta(hours=2)
+    expected_latest_iso = expected_latest_dt.isoformat()
+
+    _set_orchestration_env(
+        monkeypatch,
+        bronze_dir=bronze_dir,
+        tmp_path=tmp_path,
+        backfill_start_date=start_date,
+    )
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "id": "9001",
+                    "created_at": expected_latest_iso,
+                    "content": "Synthetic post for freshness metadata test",
+                    "url": "https://truthsocial.com/@realDonaldTrump/9001",
+                    "media": [],
+                    "replies_count": 1,
+                    "reblogs_count": 2,
+                    "favourites_count": 3,
+                }
+            ],
+            headers={"ETag": '"fresh-etag"'},
+        )
+
+    with dg.instance_for_test() as instance:
+        client = httpx.Client(transport=httpx.MockTransport(_handler))
+        try:
+            result = dg.materialize(
+                [bronze_truth_social],
+                resources={"http_client": client},
+                instance=instance,
+            )
+        finally:
+            client.close()
+
+        assert result.success is True
+        mats = result.asset_materializations_for_node("bronze_truth_social")
+        assert len(mats) == 1
+        assert "latest_post_created_at" in mats[0].metadata
+        assert mats[0].metadata["latest_post_created_at"].value == expected_latest_iso
+
+        records = instance.event_log_storage.get_records_for_run(result.run_id).records
+        info_messages = [
+            r.event_log_entry.user_message
+            for r in records
+            if r.event_log_entry.dagster_event_type is None
+            and r.event_log_entry.level == logging.INFO
+        ]
+        assert any(
+            "latest_post_created_at=" in msg and expected_latest_iso in msg
+            for msg in info_messages
+        )

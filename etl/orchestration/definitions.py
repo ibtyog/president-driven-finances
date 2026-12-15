@@ -1,9 +1,11 @@
 """Dagster asset graph, jobs, schedule, and failure sensor for Bronze -> Silver ETL."""
 
 import logging
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import dagster as dg
 import httpx
@@ -48,6 +50,47 @@ def _log_gate(context: AssetExecutionContext, gate: GateResult) -> None:
         context.log.error(error)
 
 
+class _DagsterForwardingHandler(logging.Handler):
+    """Forward Python stdlib logging records into a Dagster AssetExecutionContext log."""
+
+    def __init__(self, context: AssetExecutionContext, level: int = logging.INFO) -> None:
+        super().__init__(level=level)
+        self._context = context
+        self.setFormatter(logging.Formatter("[%(name)s] %(message)s"))
+
+    def emit(self, record: logging.LogRecord) -> None:
+        msg = self.format(record)
+        if record.levelno >= logging.CRITICAL:
+            self._context.log.critical(msg)
+        elif record.levelno >= logging.ERROR:
+            self._context.log.error(msg)
+        elif record.levelno >= logging.WARNING:
+            self._context.log.warning(msg)
+        elif record.levelno >= logging.INFO:
+            self._context.log.info(msg)
+        else:
+            self._context.log.debug(msg)
+
+
+@contextmanager
+def _forward_ingestion_logs(
+    context: AssetExecutionContext,
+    level: int = logging.INFO,
+) -> Iterator[None]:
+    """Attach a temporary handler to ``ingestion`` logger to forward logs to Dagster UI."""
+    ingestion_logger = logging.getLogger("ingestion")
+    prev_level = ingestion_logger.level
+    handler = _DagsterForwardingHandler(context, level=level)
+    if ingestion_logger.getEffectiveLevel() > level:
+        ingestion_logger.setLevel(level)
+    ingestion_logger.addHandler(handler)
+    try:
+        yield
+    finally:
+        ingestion_logger.removeHandler(handler)
+        ingestion_logger.setLevel(prev_level)
+
+
 def _run_bronze_connector(
     connector: SourceConnector,
     context: AssetExecutionContext,
@@ -65,7 +108,7 @@ def _run_bronze_connector(
             headers={"User-Agent": "pdf-ingestion/0.1"},
         )
     )
-    with client_ctx as active_client:
+    with client_ctx as active_client, _forward_ingestion_logs(context):
         result = connector.run(storage, state, settings, active_client)
 
     context.log.info(
@@ -88,13 +131,16 @@ def _run_bronze_connector(
             },
         )
 
-    return dg.MaterializeResult(
-        metadata={
-            "status": result.status,
-            "records_written": result.records_written,
-            "files_written": result.files_written,
-        }
-    )
+    metadata: dict[str, Any] = {
+        "status": result.status,
+        "records_written": result.records_written,
+        "files_written": result.files_written,
+    }
+    latest_post_created_at = result.details.get("latest_post_created_at")
+    if latest_post_created_at is not None:
+        metadata["latest_post_created_at"] = latest_post_created_at
+
+    return dg.MaterializeResult(metadata=metadata)
 
 
 @dg.asset(group_name="bronze", retry_policy=_BRONZE_RETRY_POLICY)
