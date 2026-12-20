@@ -61,3 +61,36 @@ docker compose up -d --build dagster
 - `DAGSTER_CRON_SCHEDULE=0 * * * *` — UTC cron expression for `pipeline_schedule` (`full_pipeline_job`).
 - `ALERT_WEBHOOK_URL=` — Optional webhook URL receiving a JSON `POST` payload from `pipeline_failure_sensor` when a run fails.
 - `ALLOW_MISSING_SOURCES=false` — When `true`, allows missing Bronze sources in `bronze_quality_gate` and `silver_quality_gate`.
+- `GOLD_DUCKDB_PATH=./data/gold/gold.duckdb` — DuckDB file holding the Gold star schema (physical tables only, no views).
+- `GOLD_PARQUET_URI=./data/gold/parquet` — Parquet export of the 8 Gold tables, rewritten after every Gold build.
+- `AI_DATA_DIR=./data/ai` and `AI_MODEL_VERSION=laya_base_v1` — Gold reads `<AI_DATA_DIR>/classifications/<AI_MODEL_VERSION>/predictions.parquet`.
+
+## Gold Star Schema (`etl/dbt/models/gold/`)
+
+`run_gold_transform(settings, run_at_utc=None, *, full_refresh=False)` in `etl/transform.py` builds `data/gold/gold.duckdb` from the Silver Parquet files and the AI predictions
+(`dbt seed` + `dbt run --target gold`). It needs `SILVER_CANDLE_INTERVAL=30m`. Silver runs never build Gold. After a successful run the seed tables are dropped, so the
+file holds exactly these 8 tables, and each one is exported to `data/gold/parquet/<table>.parquet`.
+
+| Table | Grain / role |
+| --- | --- |
+| `dim_time` | Static calendar, one row per 30 min UTC slot, 2025-01-18 .. 2027-12-31 (51,744 rows) |
+| `dim_asset` | 5 assets |
+| `dim_post` | All Silver posts plus sentinel `post_id = -1` (`No Post`); AI labels of `AI_MODEL_VERSION` |
+| `dim_bitcoin_network` | Mempool regime combinations plus sentinel `-1` (`No Block`); the id is a stable arithmetic code |
+| `fact_market_candles` | 1 candle x 1 asset, incremental (`delete+insert` on `time_id`, `asset_id`) |
+| `agg_daily_market_summary` | `date_utc x asset_id` |
+| `agg_narrative_market_impact` | `topic x sentiment x asset x US session`, includes `No Post` baseline rows |
+| `agg_post_event_study` | `post x asset` for posts attached to a candle |
+
+Rules worth knowing:
+
+- US sessions use New York local time (EST/EDT); weekends and full NYSE closures are `Weekend / Holiday` (`seeds/nyse_holidays.csv`, early closes ignored). `day_type` and calendar columns use the UTC date.
+- Confidence thresholds apply per field: topic (sentiment) is `Uncertain` below `gold_uncertain_below` (0.70) of its own confidence; `confidence_tier` uses `min_confidence` (`gold_high_confidence_from` = 0.85). Both are dbt vars.
+- Posts without a prediction are `Pending AI`; a missing `predictions.parquet` is not an error (one warning, all text posts `Pending AI`). Predictions join on `truth_post_id` only.
+- Only the first post of each slot is attached to a candle. In `agg_daily_market_summary`, `posts_count` counts all posts of the UTC date (repeated for every asset) and `slots_with_posts_count` counts the asset's candles with a post.
+- All `*_pct` columns and ratios are fractions.
+
+**Incremental load.** Each run reprocesses candles from the newest loaded slot minus `gold_lookback_hours` (48 h), so late corrections inside that window are picked up. Dimensions and aggregates are rebuilt every run.
+Switching `AI_MODEL_VERSION` only changes `dim_post` and the aggregates; the fact keeps its keys.
+
+**Full refresh** (`run_gold_transform(settings, full_refresh=True)`) is needed after changed thresholds or label rules, and after Silver corrections older than the lookback window, because the fact keeps its old rows.

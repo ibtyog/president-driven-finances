@@ -31,6 +31,10 @@ class EtlSettings(BaseSettings):
     quarantine_uri: str = "./data/quarantine"
     gx_reports_dir: str = "./data/reports/gx"
     duckdb_path: str = "./data/pdf.duckdb"
+    gold_duckdb_path: str = "./data/gold/gold.duckdb"
+    gold_parquet_uri: str = "./data/gold/parquet"
+    ai_data_dir: str = "./data/ai"
+    ai_model_version: str = "laya_base_v1"
 
     binance_interval: str = "1m"
     silver_candle_interval: str = "30m"
@@ -46,7 +50,15 @@ class EtlSettings(BaseSettings):
         # Fall back to ingestion's STORAGE_URI when BRONZE_URI is unset or blank.
         return os.environ.get("STORAGE_URI", "").strip() or "./data/bronze"
 
-    @field_validator("silver_uri", "quarantine_uri", "gx_reports_dir", "duckdb_path")
+    @field_validator(
+        "silver_uri",
+        "quarantine_uri",
+        "gx_reports_dir",
+        "duckdb_path",
+        "gold_duckdb_path",
+        "gold_parquet_uri",
+        "ai_data_dir",
+    )
     @classmethod
     def _require_non_blank_path(cls, value: str) -> str:
         stripped = value.strip()
@@ -123,6 +135,22 @@ class EtlSettings(BaseSettings):
         """Return duckdb_path normalized with forward slashes."""
         return _normalize_posix(self.duckdb_path)
 
+    def gold_duckdb_posix(self) -> str:
+        """Return gold_duckdb_path normalized with forward slashes."""
+        return _normalize_posix(self.gold_duckdb_path)
+
+    def gold_parquet_posix(self) -> str:
+        """Return gold_parquet_uri normalized with forward slashes."""
+        return _normalize_posix(self.gold_parquet_uri)
+
+    def ai_data_posix(self) -> str:
+        """Return ai_data_dir normalized with forward slashes."""
+        return _normalize_posix(self.ai_data_dir)
+
+    def predictions_posix(self) -> str:
+        """Return the predictions.parquet path of the configured AI model version."""
+        return f"{self.ai_data_posix()}/classifications/{self.ai_model_version}/predictions.parquet"
+
     def dbt_vars(
         self,
         run_at_utc: datetime | None = None,
@@ -130,6 +158,7 @@ class EtlSettings(BaseSettings):
         has_binance: bool = True,
         has_truth_social: bool = True,
         has_mempool: bool = True,
+        has_predictions: bool = True,
     ) -> dict[str, Any]:
         """Build the --vars dictionary passed to dbt seed/run."""
         return {
@@ -146,4 +175,7 @@ class EtlSettings(BaseSettings):
             "has_binance": has_binance,
             "has_truth_social": has_truth_social,
             "has_mempool": has_mempool,
+            "ai_model_version": self.ai_model_version,
+            "predictions_path": self.predictions_posix(),
+            "has_predictions": has_predictions,
         }

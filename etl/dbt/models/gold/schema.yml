@@ -1,0 +1,243 @@
+version: 2
+
+models:
+  - name: dim_time
+    description: "Static calendar-time dimension (SCD0): one row per 30-minute UTC slot from 2025-01-18 00:00 to 2027-12-31 23:30 UTC. Hierarchies: year > year_quarter > year_month > date_utc > time_id, and us_market_status > us_market_session > time_id. US sessions use New York local time (EST/EDT); early closes are ignored."
+    columns:
+      - name: time_id
+        description: "Primary key: slot start in UTC as YYYYMMDDHHMM."
+      - name: slot_start_utc
+        description: "Start of the 30-minute slot (UTC)."
+      - name: date_utc
+        description: "UTC calendar date of the slot."
+      - name: year
+        description: "Calendar year (UTC)."
+      - name: quarter
+        description: "Calendar quarter 1-4 (UTC)."
+      - name: year_quarter
+        description: "Year and quarter, e.g. 2025-Q1 (UTC)."
+      - name: month
+        description: "Calendar month 1-12 (UTC)."
+      - name: month_name
+        description: "English month name (UTC)."
+      - name: year_month
+        description: "Year and month, e.g. 2025-01 (UTC)."
+      - name: day_of_week
+        description: "English weekday name (UTC date)."
+      - name: day_of_week_num
+        description: "Weekday number for sorting: 1 = Monday .. 7 = Sunday."
+      - name: day_type
+        description: "Weekday or Weekend, by the UTC date."
+      - name: hour_us_eastern
+        description: "Hour of day 0-23 in New York local time (EST/EDT)."
+      - name: us_holiday_status
+        description: "NYSE Holiday or Regular Day, by the New York local date (full closures only)."
+      - name: us_market_status
+        description: "Market Open only during the Regular Session, otherwise Market Closed."
+      - name: us_market_session
+        description: "US session in New York time: Pre-Market 04:00-09:30, Regular Session 09:30-16:00, After-Hours 16:00-20:00, Overnight (Closed); Saturdays, Sundays and NYSE holidays are entirely Weekend / Holiday."
+      - name: us_market_session_order
+        description: "Sort order of us_market_session: 1 Pre-Market .. 5 Weekend / Holiday."
+      - name: global_fx_session
+        description: "Global FX session by UTC hour: Asia 00-07, London 08-12, London-New York Overlap 13-16, New York 17-23."
+      - name: global_fx_session_order
+        description: "Sort order of global_fx_session: 1 Asia .. 4 New York."
+  - name: dim_asset
+    description: "Asset dictionary (SCD1), one row per traded cryptocurrency. Hierarchies: asset_category > asset_id and market_cap_tier > asset_id."
+    columns:
+      - name: asset_id
+        description: "Primary key."
+      - name: symbol
+        description: "Ticker symbol, e.g. BTC."
+      - name: trading_pair
+        description: "Binance trading pair, e.g. BTCUSDT."
+      - name: asset_name
+        description: "Full asset name."
+      - name: asset_category
+        description: "Layer 1, Payment Token or Memecoin."
+      - name: market_cap_tier
+        description: "Market capitalisation tier: Mega Cap, Large Cap or Small/Mid Cap."
+      - name: launch_year
+        description: "Year the asset launched."
+      - name: volatility_profile
+        description: "Expected volatility: Low, Medium or High."
+  - name: dim_post
+    description: "Truth Social posts (SCD0 publication metadata, SCD1 AI labels) plus the sentinel row post_id = -1 (No Post) used by slots without a post. Hierarchy: topic_category > topic_sentiment_key > post_id. AI labels come from the model version set in AI_MODEL_VERSION; confidence thresholds are dbt vars (gold_uncertain_below, gold_high_confidence_from) applied per field."
+    columns:
+      - name: post_id
+        description: "Primary key: truth_post_id as BIGINT, or -1 for No Post."
+      - name: truth_post_id
+        description: "Truth Social post id (text). NULL for No Post."
+      - name: published_at_utc
+        description: "Publication time (UTC). NULL for No Post."
+      - name: post_type
+        description: "Original, ReTruth or No Post."
+      - name: content_format
+        description: "Text Only, Media & Text, Media Only, URL Only or No Post."
+      - name: media_presence
+        description: "Has Media, No Media or No Post."
+      - name: linked_domain
+        description: "First linked domain in the text, none when there is no link."
+      - name: slot_rank_role
+        description: "First Post in Slot or Subsequent Post in Slot. Only the first post of a slot is attached to candles."
+      - name: topic_category
+        description: "AI topic: Crypto, Tariffs & Trade, Fed & Economy, General Politics; Uncertain when topic confidence is below the threshold; Media Only / URL Only for non-text posts; Pending AI when text has no prediction; No Post for the sentinel."
+      - name: sentiment_label
+        description: "AI sentiment: Positive, Neutral, Negative; Uncertain when sentiment confidence is below the threshold; Pending AI without a prediction; Not Applicable for non-text posts and No Post."
+      - name: confidence_tier
+        description: "Tier of min_confidence: High (85%+), Moderate (70-85%), Low (<70%); Pending AI without a prediction; Not Applicable for non-text posts and No Post."
+      - name: confidence_tier_order
+        description: "Sort order of confidence_tier: 1 High .. 5 Not Applicable."
+      - name: topic_sentiment_key
+        description: "topic_category and sentiment_label joined with ' | ' (unique hierarchy level)."
+      - name: topic_confidence
+        description: "Model confidence of the topic, 0-1. NULL without a prediction."
+      - name: sentiment_confidence
+        description: "Model confidence of the sentiment, 0-1. NULL without a prediction."
+      - name: min_confidence
+        description: "Lower of topic and sentiment confidence. NULL without a prediction."
+      - name: ai_model_version
+        description: "Model version that produced the labels. NULL without a prediction."
+      - name: content_preview
+        description: "First 280 characters of the cleaned post text."
+      - name: url
+        description: "Link to the post."
+  - name: dim_bitcoin_network
+    description: "Bitcoin network regime junk dimension plus the sentinel row bitcoin_network_id = -1 (No Block) for slots without a mined block. The id is a stable arithmetic code of the six attributes, never a row number. Hierarchy: settlement_status > network_congestion > bitcoin_network_id (High and Critical congestion always mean a Settlement Bottleneck, so the hierarchy is strictly 1:N)."
+    columns:
+      - name: bitcoin_network_id
+        description: "Primary key: stable code of the six attributes, -1 for No Block."
+      - name: network_congestion
+        description: "Low, Moderate, High, Critical, Unknown or No Block."
+      - name: fee_regime
+        description: "Cheap, Normal, Elevated, Spike, Unknown or No Block."
+      - name: fee_pressure_level
+        description: "Flat Queue, Priority Premium, Panic Outbidding, Unknown or No Block."
+      - name: block_fill_level
+        description: "Low Fill, Normal Fill, Near Full Capacity, Unknown or No Block."
+      - name: settlement_status
+        description: "Settlement Bottleneck, Normal Flow or No Block."
+      - name: empty_block_status
+        description: "Contains Empty Block, No Empty Blocks or No Block."
+      - name: network_congestion_order
+        description: "Sort order of network_congestion: 1 Low .. 4 Critical, 5 Unknown / No Block."
+      - name: fee_regime_order
+        description: "Sort order of fee_regime: 1 Cheap .. 4 Spike, 5 Unknown / No Block."
+      - name: fee_pressure_order
+        description: "Sort order of fee_pressure_level: 1 Flat Queue .. 3 Panic Outbidding, 4 Unknown / No Block."
+      - name: block_fill_order
+        description: "Sort order of block_fill_level: 1 Low Fill .. 3 Near Full Capacity, 4 Unknown / No Block."
+  - name: fact_market_candles
+    description: "Fact table. Grain: one closed 30-minute UTC candle of one cryptocurrency. Loaded incrementally (delete+insert on time_id, asset_id), reprocessing the last gold_lookback_hours before the newest loaded slot. Posts are attached to the first post of the slot only; missing posts or blocks use the -1 sentinels."
+    columns:
+      - name: time_id
+        description: "Foreign key to dim_time."
+      - name: asset_id
+        description: "Foreign key to dim_asset."
+      - name: post_id
+        description: "Foreign key to dim_post, -1 when the slot has no post."
+      - name: bitcoin_network_id
+        description: "Foreign key to dim_bitcoin_network, -1 when the slot has no mined block."
+      - name: open_price
+        description: "Opening price (USDT)."
+      - name: high_price
+        description: "Highest price (USDT)."
+      - name: low_price
+        description: "Lowest price (USDT)."
+      - name: close_price
+        description: "Closing price (USDT)."
+      - name: volume_base
+        description: "Traded volume in the base asset (additive)."
+      - name: trading_volume_usd
+        description: "Traded volume in USDT (additive)."
+      - name: aggressive_buy_volume_usd
+        description: "Volume bought by aggressive takers in USDT (additive)."
+      - name: trades_count
+        description: "Number of trades (additive)."
+      - name: price_volatility_pct
+        description: "(high - low) / open as a fraction."
+      - name: bitcoin_median_fee
+        description: "Median Bitcoin fee (sat/vB) of blocks mined in the slot. NULL when there is no block."
+  - name: agg_daily_market_summary
+    description: "ROLAP aggregate. Grain: UTC date x asset. All *_pct values and ratios are fractions."
+    columns:
+      - name: date_utc
+        description: "UTC date."
+      - name: asset_id
+        description: "Foreign key to dim_asset."
+      - name: open_price
+        description: "Open of the first candle of the day."
+      - name: high_price
+        description: "Highest high of the day."
+      - name: low_price
+        description: "Lowest low of the day."
+      - name: close_price
+        description: "Close of the last candle of the day."
+      - name: daily_return_pct
+        description: "(day close - day open) / day open, as a fraction."
+      - name: total_trading_volume_usd
+        description: "Sum of trading_volume_usd."
+      - name: total_trades_count
+        description: "Sum of trades_count."
+      - name: total_aggressive_buy_volume_usd
+        description: "Sum of aggressive_buy_volume_usd."
+      - name: buyer_volume_ratio
+        description: "Aggressive buy volume / trading volume, as a fraction."
+      - name: avg_price_volatility_pct
+        description: "Mean candle price_volatility_pct."
+      - name: posts_count
+        description: "All posts published on that UTC date (not only first-in-slot ones). The value is repeated for every asset of the day, so do not sum it across assets."
+      - name: slots_with_posts_count
+        description: "Number of this asset's candles that have a post attached (post_id <> -1)."
+      - name: avg_bitcoin_median_fee
+        description: "Mean bitcoin_median_fee over candles with a block."
+      - name: bottleneck_slots_count
+        description: "Number of candles in a Settlement Bottleneck regime."
+  - name: agg_narrative_market_impact
+    description: "ROLAP aggregate. Grain: topic_category x sentiment_label x asset x US market session. Keeps the No Post rows as the market baseline (distinct_posts_count is 0 there). Returns are fractions."
+    columns:
+      - name: topic_category
+        description: "Topic of the slot's first post (see dim_post), or No Post."
+      - name: sentiment_label
+        description: "Sentiment of the slot's first post (see dim_post), or Not Applicable for No Post."
+      - name: asset_id
+        description: "Foreign key to dim_asset."
+      - name: us_market_session
+        description: "US market session of the candle (see dim_time)."
+      - name: candles_count
+        description: "Number of candles in the group."
+      - name: distinct_posts_count
+        description: "Number of distinct posts attached to those candles; 0 for No Post."
+      - name: avg_return_pct
+        description: "Mean candle return (close - open) / open."
+      - name: avg_abs_return_pct
+        description: "Mean absolute candle return."
+      - name: avg_price_volatility_pct
+        description: "Mean price_volatility_pct."
+      - name: avg_trading_volume_usd
+        description: "Mean trading volume per candle (USDT)."
+      - name: total_trading_volume_usd
+        description: "Total trading volume (USDT)."
+      - name: avg_buyer_volume_ratio
+        description: "Mean per-candle aggressive buy volume / trading volume."
+      - name: avg_trades_count
+        description: "Mean number of trades per candle."
+  - name: agg_post_event_study
+    description: "ROLAP event study. Grain: post x asset, for posts attached to a candle (post_id <> -1). Windows are time based over the full fact, so a missing slot gives NULL or fewer slots. Returns and ratios are fractions."
+    columns:
+      - name: time_id
+        description: "Foreign key to dim_time: the candle containing the post (t0)."
+      - name: asset_id
+        description: "Foreign key to dim_asset."
+      - name: post_id
+        description: "Foreign key to dim_post."
+      - name: bitcoin_network_id
+        description: "Foreign key to dim_bitcoin_network at t0."
+      - name: return_t0_30m
+        description: "(close - open) / open of the t0 candle."
+      - name: baseline_volatility_t_minus_30m
+        description: "price_volatility_pct of the slot exactly 30 minutes before t0; NULL when that slot is missing."
+      - name: abnormal_volume_ratio
+        description: "t0 trading volume (USDT) / mean trading volume of the 4 slots in the previous 2 hours (only existing slots count)."
+      - name: buyer_volume_ratio_t0
+        description: "Aggressive buy volume / trading volume of the t0 candle."

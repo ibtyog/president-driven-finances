@@ -7,3 +7,9 @@ pdf_dbt:
       threads: 4
       settings:
         TimeZone: "UTC"
+    gold:
+      type: duckdb
+      path: "{{ env_var('PDF_GOLD_DUCKDB_PATH', './data/gold/gold.duckdb') }}"
+      threads: 4
+      settings:
+        TimeZone: "UTC"
