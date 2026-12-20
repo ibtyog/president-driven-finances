@@ -52,8 +52,11 @@ def get_model_spec(version: str, settings: AISettings) -> ModelSpec:
     if version == "laya_base_v1":
         return ModelSpec(version, _BASE_MODEL, _BASE_REVISION)
     if version == "laya_ft_v1":
-        path = settings.ai_model_path.strip() or (
-            PurePath(settings.ai_data_dir) / "models" / "laya_ft_v1"
-        ).as_posix()
+        path = (
+            settings.ai_model_path.strip()
+            or (PurePath(settings.ai_data_dir) / "models" / "laya_ft_v1").as_posix()
+        )
         return ModelSpec(version, path, None)
-    raise ValueError(f"Unknown model version {version!r}; known versions: {', '.join(_KNOWN_VERSIONS)}")
+    raise ValueError(
+        f"Unknown model version {version!r}; known versions: {', '.join(_KNOWN_VERSIONS)}"
+    )

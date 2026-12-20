@@ -32,7 +32,12 @@ def _answer(topic_p, sent_p, conf=0.01):
 def stub(monkeypatch):
     mod = types.ModuleType("laya")
     mod.loads, mod.batches = [], []
-    topic = {"Crypto": 0.7, "Tariffs_And_Trade": 0.1, "Fed_And_Economy": 0.1, "General_Politics": 0.1}
+    topic = {
+        "Crypto": 0.7,
+        "Tariffs_And_Trade": 0.1,
+        "Fed_And_Economy": 0.1,
+        "General_Politics": 0.1,
+    }
     sent = {"Positive": 0.2, "Neutral": 0.3, "Negative": 0.5}
     mod.reply = lambda n: [_answer(topic, sent) for _ in range(n)]
 
@@ -85,7 +90,9 @@ def test_temperature_rescales_and_renormalises(stub):
 
 def test_local_path_has_no_revision_and_must_exist(stub, tmp_path):
     with pytest.raises(FileNotFoundError, match="missing"):
-        LayaClassifier(ModelSpec("v", str(tmp_path / "missing"), None), "auto", 8, 256).predict_batch(["a"])
+        LayaClassifier(
+            ModelSpec("v", str(tmp_path / "missing"), None), "auto", 8, 256
+        ).predict_batch(["a"])
     ckpt = tmp_path / "ckpt"
     ckpt.mkdir()
     LayaClassifier(ModelSpec("v", str(ckpt), None), "cpu", 8, 256).predict_batch(["a"])
