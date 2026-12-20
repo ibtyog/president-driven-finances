@@ -29,6 +29,9 @@ uv run ai classify --first-in-slot-only     # only the first post of each slot
 uv run ai compare laya_base_v1 laya_ft_v1   # agreement per task + label counts on shared posts
 ```
 
+`uv sync --extra ai` installs the right `torch` for the machine: MPS on a Mac, CUDA on Windows and Linux. CUDA 13
+needs an up-to-date NVIDIA driver and a GTX 16xx / RTX card or newer; without a usable GPU Laya falls back to CPU. The log line `Laya ... running on ...` shows the device in use.
+
 The first run downloads the pinned model from Hugging Face. Expect ~45 minutes for the full backfill on a laptop;
 progress is logged per chunk of 512 posts and every finished chunk is saved, so an interrupted run resumes where it stopped.
 
@@ -60,7 +63,7 @@ to the post as published. To re-classify everything, use a new model version.
 | `SILVER_URI` | `./data/silver` | Where Silver Parquet is read from |
 | `AI_MODEL_VERSION` | `laya_base_v1` | Version to classify with / read in Gold |
 | `AI_MODEL_PATH` | empty | Optional checkpoint path override for `laya_ft_v1` |
-| `AI_DEVICE` | `auto` | `auto`, `cpu`, `mps` or `cuda` |
+| `AI_DEVICE` | `auto` | `auto` picks CUDA, then Apple MPS, then CPU; or force `cuda`, `mps`, `cpu` |
 | `AI_BATCH_SIZE` | `32` | Posts per forward pass |
 | `AI_MAX_LENGTH` | `1024` | Token limit, always passed to Laya (its own default of 512 truncates silently) |
 | `AI_AUTO_INFER` | `true` | Dagster asset runs inference; `false` only validates |

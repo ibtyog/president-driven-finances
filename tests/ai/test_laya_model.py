@@ -42,6 +42,8 @@ def stub(monkeypatch):
     mod.reply = lambda n: [_answer(topic, sent) for _ in range(n)]
 
     class Agent:
+        device = "mps"
+
         def predict_batch(self, texts, questions, **kw):
             mod.batches.append((list(texts), questions, kw))
             return mod.reply(len(texts))
@@ -61,6 +63,12 @@ def test_loads_lazily_with_pinned_revision(stub):
     clf.predict_batch(["a"])
     clf.predict_batch(["b"])
     assert stub.loads == [("convaiinnovations/laya", {"device": None, "revision": "abc123"})]
+
+
+def test_logs_the_device_laya_picked(stub, caplog):
+    with caplog.at_level("INFO", logger="ai"):
+        LayaClassifier(SPEC, device="auto", batch_size=8, max_length=256).predict_batch(["a"])
+    assert "running on mps" in caplog.text
 
 
 def test_passes_max_len_batch_size_and_questions(stub):
