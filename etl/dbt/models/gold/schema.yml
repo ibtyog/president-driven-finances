@@ -103,7 +103,7 @@ models:
       - name: url
         description: "Link to the post."
   - name: dim_bitcoin_network
-    description: "Bitcoin network regime junk dimension plus the sentinel row bitcoin_network_id = -1 (No Block) for slots without a mined block. The id is a stable arithmetic code of the six attributes, never a row number. Hierarchy: settlement_status > network_congestion > bitcoin_network_id (a congestion level can occur under both settlement statuses, so the level is identified by the pair)."
+    description: "Bitcoin network regime junk dimension plus the sentinel row bitcoin_network_id = -1 (No Block) for slots without a mined block. The id is a stable arithmetic code of the six attributes, never a row number. Hierarchy: settlement_status > network_congestion > bitcoin_network_id (High and Critical congestion always mean a Settlement Bottleneck, so the hierarchy is strictly 1:N)."
     columns:
       - name: bitcoin_network_id
         description: "Primary key: stable code of the six attributes, -1 for No Block."

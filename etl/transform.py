@@ -270,9 +270,8 @@ def run_gold_transform(
     parquet_files: dict[str, Path] = {}
     con = duckdb.connect(str(gold_db))
     try:
-        for (
-            seed
-        ) in GOLD_DBT_SEEDS:  # seeds only feed the models: gold.duckdb keeps just the 8 tables
+        # seeds only feed the models: gold.duckdb keeps just the 8 tables
+        for seed in GOLD_DBT_SEEDS:
             con.execute(f'DROP TABLE IF EXISTS "{seed}"')
         for model in GOLD_MODELS:
             row_counts[model] = con.execute(f'SELECT count(*) FROM "{model}"').fetchone()[0]

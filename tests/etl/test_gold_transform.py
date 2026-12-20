@@ -29,7 +29,7 @@ TRUMP_GAP = 68  # slot index of 2025-01-22 10:00 UTC, missing for TRUMP only
 ARCHETYPES = [
     ("Low", "Cheap", "Under_P25", "Flat_Queue", False, 0, 0.5),
     ("High", "Spike", "Near_Full_Cap", "Panic_Outbidding", True, 0, 8.0),
-    ("High", "Normal", "Normal_IQR", "Priority_Premium", False, 1, 1.5),
+    ("Moderate", "Normal", "Normal_IQR", "Priority_Premium", False, 1, 1.5),
     ("Unknown", "Unknown", "Unknown", "Unknown", False, 0, None),
 ]
 
@@ -505,9 +505,9 @@ def test_primary_keys_and_grains_are_unique_and_not_null(built, table, key):
         ("dim_asset", "asset_id", "market_cap_tier"),
         ("dim_post", "topic_sentiment_key", "topic_category"),
         ("dim_post", "post_id", "topic_sentiment_key"),
-        # settlement_status / network_congestion are not nested: the congestion level is identified
-        # by the pair, and the id is 1:N under that pair
-        ("dim_bitcoin_network", "bitcoin_network_id", "settlement_status || network_congestion"),
+        # Silver: High/Critical congestion implies Elevated/Spike fees, i.e. always a bottleneck
+        ("dim_bitcoin_network", "network_congestion", "settlement_status"),
+        ("dim_bitcoin_network", "bitcoin_network_id", "network_congestion"),
     ],
 )
 def test_hierarchies_are_strictly_one_to_n(built, table, child, parent):
