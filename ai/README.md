@@ -1,7 +1,80 @@
-# AI / ML Layer (`ai/`)
+# AI Layer (`ai/`)
 
-Placeholder skeleton reserved for 1–2 future AI modules:
-1. Text classification & sentiment enrichment (e.g., Laya / ModernBERT)
-2. Optional multimodal/vision or volatility prediction models (e.g., media classification, XGBoost)
+Classifies Truth Social posts from `silver_truth_social_posts.parquet` with [Laya](https://huggingface.co/convaiinnovations/laya)
+(topic + market sentiment in one forward pass) and stores the result in versioned Parquet files.
+Only `Text_Only` and `Media_And_Text` posts are classified; non-text posts are handled downstream.
 
-If GPU/CUDA dependencies (`torch`, `transformers`) conflict with `etl` later, this directory can be split into its own standalone `pyproject.toml` without disturbing `ingestion/` or `etl/`.
+## Laya version
+
+| Item | Value | Pinned in |
+| --- | --- | --- |
+| Python package | `laya==0.6.0` | `pyproject.toml` (`ai` extra) |
+| Model repo | `convaiinnovations/laya` | `ai/registry.py` (`laya_base_v1`) |
+| Model revision | `ed6524f5ce8961e6b8dbd25004fa9b8ac8e80ec5` | `ai/registry.py` (`laya_base_v1`) |
+| License | Apache-2.0 | - |
+| Prompt schema | `v1` | `ai/registry.py` (`PROMPT_SCHEMA_VERSION`) |
+
+**Bumping:** a new package, revision or prompt changes predictions, so it is a new model version. Add a new spec to
+`ai/registry.py` (e.g. `laya_base_v2`), update the pin in `pyproject.toml` and run `uv lock`, then set
+`AI_MODEL_VERSION` to the new name. Never overwrite the files of an existing version; the old predictions stay valid for comparison
+(`uv run ai compare laya_base_v1 laya_base_v2`). Each version's `metadata.json` records what produced it.
+
+## Usage
+
+```bash
+uv sync --extra ai
+uv run ai classify                          # AI_MODEL_VERSION, only posts without a prediction
+uv run ai classify --model laya_ft_v1       # another version
+uv run ai classify --first-in-slot-only     # only the first post of each slot
+uv run ai compare laya_base_v1 laya_ft_v1   # agreement per task + label counts on shared posts
+```
+
+The first run downloads the pinned model from Hugging Face. Expect ~45 minutes for the full backfill on a laptop;
+progress is logged per chunk of 512 posts and every finished chunk is saved, so an interrupted run resumes where it stopped.
+
+## Storage
+
+```text
+data/ai/
+  models/                      # local fine-tuned checkpoints (gitignored with data/)
+  classifications/<model_version>/
+    predictions.parquet        # one row per post
+    metadata.json              # model id/path, revision, laya version, prompt schema, max_length, temperature, rows, updated_at_utc
+```
+
+`predictions.parquet` columns: `truth_post_id`, `content_hash` (sha256 of `content_clean`, audit only), `model_version`,
+`topic_pred`, `topic_confidence`, `topic_probs_json`, `sentiment_pred`, `sentiment_confidence`, `sentiment_probs_json`,
+`min_confidence`, `classified_at_utc`. Confidence is Laya's `answer_confidence` (probability of the chosen class).
+Confidence tiers are computed downstream in Gold SQL.
+
+### One prediction per post, ever
+
+Posts are skipped by `truth_post_id` only. An edited post is **not** re-predicted: the study measures the price reaction
+to the post as published. To re-classify everything, use a new model version.
+
+## Configuration (`AI_*`, see `.env.example`)
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `AI_DATA_DIR` | `./data/ai` | Root of models and classifications |
+| `SILVER_URI` | `./data/silver` | Where Silver Parquet is read from |
+| `AI_MODEL_VERSION` | `laya_base_v1` | Version to classify with / read in Gold |
+| `AI_MODEL_PATH` | empty | Optional checkpoint path override for `laya_ft_v1` |
+| `AI_DEVICE` | `auto` | `auto`, `cpu`, `mps` or `cuda` |
+| `AI_BATCH_SIZE` | `32` | Posts per forward pass |
+| `AI_MAX_LENGTH` | `1024` | Token limit, always passed to Laya (its own default of 512 truncates silently) |
+| `AI_AUTO_INFER` | `true` | Dagster asset runs inference; `false` only validates |
+
+## Dagster
+
+Asset `ai_post_classifications` (group `ai`) runs after `silver_quality_gate`. It is not yet part of
+`full_pipeline_job` / `silver_only_job` (wired in a separate step). Re-running with nothing new is a no-op that never loads the model.
+
+With `AI_AUTO_INFER=false` (small CPU/RAM machines using a `predictions.parquet` computed elsewhere, e.g. Colab) nothing
+imports `torch`/`laya`: the asset checks that the file exists and matches the schema, and reports the number of
+unclassified posts as metadata.
+
+## Fine-tuned model (`laya_ft_v1`)
+
+Place the checkpoint in `data/ai/models/laya_ft_v1/` (or set `AI_MODEL_PATH`), then run `uv run ai classify --model laya_ft_v1`
+and switch with `AI_MODEL_VERSION=laya_ft_v1`. Base predictions stay untouched. Training itself is out of scope here.
