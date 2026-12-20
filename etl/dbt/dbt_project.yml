@@ -33,6 +33,12 @@ vars:
   mempool_weight_p75: 3994080
   mempool_spread_p25: 77.5
   mempool_spread_p95: 500.0
+  ai_model_version: "laya_base_v1"
+  predictions_path: "./data/ai/classifications/laya_base_v1/predictions.parquet"
+  has_predictions: true
+  gold_lookback_hours: 48
+  gold_uncertain_below: 0.70
+  gold_high_confidence_from: 0.85
 
 models:
   pdf_dbt:
@@ -44,3 +50,8 @@ models:
     silver:
       +materialized: external
       +format: parquet
+    gold:
+      +materialized: table
+      +persist_docs:
+        relation: true
+        columns: true

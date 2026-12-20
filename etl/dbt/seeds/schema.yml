@@ -12,3 +12,8 @@ seeds:
         market_cap_tier: VARCHAR
         launch_year: SMALLINT
         volatility_profile: VARCHAR
+  - name: nyse_holidays
+    config:
+      column_types:
+        holiday_date: DATE
+        holiday_name: VARCHAR

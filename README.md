@@ -49,6 +49,9 @@ Bronze Parquet files land under `data/bronze/`, persistent rotating ingestion lo
 - `GX_REPORTS_DIR=./data/reports/gx` — Great Expectations JSON/HTML report output directory.
 - `DUCKDB_PATH=./data/pdf.duckdb` — DuckDB catalog file used by `dbt-duckdb`.
 - `SILVER_CANDLE_INTERVAL=30m` — Target Silver candle bucket size (`1m`, `5m`, `15m`, `30m`, `1h`, `4h`, `1d`).
+- `GOLD_DUCKDB_PATH=./data/gold/gold.duckdb` — DuckDB file with the Gold star schema (8 physical tables).
+- `GOLD_PARQUET_URI=./data/gold/parquet` — Parquet export of the Gold tables.
+- `AI_DATA_DIR=./data/ai`, `AI_MODEL_VERSION=laya_base_v1` — Laya predictions that Gold reads (`classifications/<version>/predictions.parquet`).
 - `DAGSTER_HOME=./data/dagster` — Dagster instance state directory (must be an absolute path when set for `dagster dev`; leave unset locally to use a temporary instance, or set to `/app/data/dagster` in Docker).
 - `DAGSTER_CRON_SCHEDULE=0 * * * *` — UTC cron schedule for `pipeline_schedule` (`full_pipeline_job`).
 - `ALERT_WEBHOOK_URL=` — Optional webhook URL that receives a JSON `POST` (`job_name`, `run_id`, `error`) from `pipeline_failure_sensor` on failed runs.
