@@ -13,6 +13,8 @@ import httpx
 import pyarrow.parquet as pq
 from dagster import AssetExecutionContext, RunFailureSensorContext
 
+from ai import runner as ai_runner
+from ai.config import AISettings
 from etl.config import EtlSettings
 from etl.orchestration.config import OrchestrationSettings
 from etl.quality import (
@@ -468,6 +470,35 @@ def silver_quality_gate(context: AssetExecutionContext) -> dg.MaterializeResult:
     )
 
 
+@dg.asset(deps=[silver_quality_gate], group_name="ai")
+def ai_post_classifications() -> dg.MaterializeResult:
+    """Classify Silver text posts with the configured model version (or validate precomputed ones)."""
+    settings = AISettings()
+    version = settings.ai_model_version
+    try:
+        new = ai_runner.run_classification(settings).new if settings.ai_auto_infer else 0
+        check = ai_runner.validate_predictions(settings)
+    except ImportError as exc:
+        raise dg.Failure(
+            description=f"{exc} Install the AI extra (`uv sync --extra ai`) or set AI_AUTO_INFER=false."
+        ) from exc
+    except (ValueError, FileNotFoundError) as exc:
+        raise dg.Failure(
+            description=f"AI classification failed: {exc}. Run `uv run ai classify` or provide a valid "
+            "predictions.parquet (see ai/README.md)."
+        ) from exc
+
+    return dg.MaterializeResult(
+        metadata={
+            "model_version": version,
+            "newly_classified": new,
+            "total": check.classified,
+            "unclassified": check.unclassified,
+            "path": str(check.path),
+        }
+    )
+
+
 full_pipeline_job = dg.define_asset_job(
     name="full_pipeline_job",
     selection=dg.AssetSelection.assets(
@@ -546,6 +577,7 @@ defs = dg.Definitions(
         bronze_quality_gate,
         silver_dbt_models,
         silver_quality_gate,
+        ai_post_classifications,
     ],
     jobs=[full_pipeline_job, silver_only_job],
     schedules=[pipeline_schedule],
