@@ -1,1 +1,1 @@
-"""Skeleton package for future AI/NLP and ML modules."""
+"""AI layer: versioned Laya classification of Truth Social posts."""
