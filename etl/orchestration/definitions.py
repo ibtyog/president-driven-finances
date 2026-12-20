@@ -1,4 +1,4 @@
-"""Dagster asset graph, jobs, schedule, and failure sensor for Bronze -> Silver ETL."""
+"""Dagster asset graph, jobs, schedule, and failure sensor for the Bronze -> Silver -> AI -> Gold pipeline."""
 
 import logging
 import threading
@@ -21,11 +21,19 @@ from etl.quality import (
     GateResult,
     load_run_stage_result,
     run_bronze_validation,
+    run_gold_validation,
     run_silver_validation,
     save_stage_report,
     write_validation_report,
 )
-from etl.transform import QUARANTINE_MODELS, SILVER_MODELS, run_silver_transform
+from etl.transform import (
+    GOLD_MODELS,
+    QUARANTINE_MODELS,
+    SILVER_MODELS,
+    publish_bi_snapshot,
+    run_gold_transform,
+    run_silver_transform,
+)
 from ingestion.config import IngestionSettings
 from ingestion.sources.base import SourceConnector
 from ingestion.sources.binance import BinanceConnector
@@ -139,6 +147,15 @@ def _load_bronze_result_for_run(
     if run_id is None:
         return None
     return load_run_stage_result(reports_dir, run_id=run_id, stage="bronze")
+
+
+def _load_silver_result_for_run(
+    reports_dir: Path | str,
+    run_id: str | None,
+) -> GateResult | None:
+    if run_id is None:
+        return None
+    return load_run_stage_result(reports_dir, run_id=run_id, stage="silver")
 
 
 def _log_gate(context: AssetExecutionContext, gate: GateResult) -> None:
@@ -501,6 +518,103 @@ def ai_post_classifications(context: AssetExecutionContext) -> dg.MaterializeRes
     )
 
 
+@dg.multi_asset(
+    specs=[
+        dg.AssetSpec(name, group_name="gold", deps=[silver_quality_gate, ai_post_classifications])
+        for name in GOLD_MODELS
+    ],
+    retry_policy=_SILVER_RETRY_POLICY,
+)
+def gold_dbt_models(context: AssetExecutionContext):
+    """Run dbt-duckdb seed/run to build the 8 Gold star-schema tables and export their Parquet."""
+    etl_settings = EtlSettings()
+    run_id = _effective_run_id(context)
+    run_at = _resolve_run_at_utc(context)
+    transform = run_gold_transform(etl_settings, run_at_utc=run_at)
+
+    if not transform.success:
+        error_msg = transform.error or "Gold dbt transform failed"
+        report_json, report_html = write_validation_report(
+            etl_settings.gx_reports_dir,
+            bronze_result=_load_bronze_result_for_run(etl_settings.gx_reports_dir, run_id),
+            silver_result=_load_silver_result_for_run(etl_settings.gx_reports_dir, run_id),
+            quarantine_counts={},
+            run_at_utc=run_at,
+            transform_error=error_msg,
+            write_stage_reports=False,
+        )
+        raise dg.Failure(
+            description=error_msg,
+            metadata={"report_json": str(report_json), "report_html": str(report_html)},
+        )
+
+    context.log.info("Gold dbt transform succeeded (%s)", transform.row_counts)
+    for name in GOLD_MODELS:
+        yield dg.MaterializeResult(
+            asset_key=name,
+            metadata={
+                "row_count": transform.row_counts.get(name, 0),
+                "parquet_path": str(transform.parquet_files.get(name, "")),
+            },
+        )
+
+
+@dg.asset(deps=[*GOLD_MODELS], group_name="quality")
+def gold_quality_gate(context: AssetExecutionContext) -> dg.MaterializeResult:
+    """Run the Gold GX gate, write the reports and publish the BI snapshot only on PASS."""
+    etl_settings = EtlSettings()
+    run_id = _effective_run_id(context)
+    run_at = _resolve_run_at_utc(context)
+
+    gold_gate = run_gold_validation(etl_settings, run_at_utc=run_at)
+    _log_gate(context, gold_gate)
+    bronze_result = _load_bronze_result_for_run(etl_settings.gx_reports_dir, run_id)
+    silver_result = _load_silver_result_for_run(etl_settings.gx_reports_dir, run_id)
+    quarantine_counts = (
+        _read_quarantine_counts(etl_settings.quarantine_uri) if silver_result is not None else {}
+    )
+
+    report_json, report_html = write_validation_report(
+        etl_settings.gx_reports_dir,
+        bronze_result=bronze_result,
+        silver_result=silver_result,
+        quarantine_counts=quarantine_counts,
+        run_at_utc=run_at,
+        gold_result=gold_gate,
+        write_stage_reports=False,
+    )
+    stage_json, stage_html = save_stage_report(
+        etl_settings.gx_reports_dir,
+        stage="gold",
+        result=gold_gate,
+        run_at_utc=run_at,
+        run_id=run_id,
+    )
+    metadata: dict[str, Any] = {
+        "report_json": str(report_json),
+        "report_html": str(report_html),
+        "stage_report_json": str(stage_json),
+        "stage_report_html": str(stage_html),
+    }
+
+    if not gold_gate.passed:
+        raise dg.Failure(
+            description="Gold quality gate failed: " + "; ".join(gold_gate.errors),
+            metadata={**metadata, "errors": gold_gate.errors, "warnings": gold_gate.warnings},
+        )
+
+    snapshot = publish_bi_snapshot(etl_settings)
+    return dg.MaterializeResult(
+        metadata={
+            **metadata,
+            "passed": True,
+            "tables_checked": len(gold_gate.tables),
+            "warnings": len(gold_gate.warnings),
+            "bi_snapshot_path": str(snapshot),
+        }
+    )
+
+
 full_pipeline_job = dg.define_asset_job(
     name="full_pipeline_job",
     selection=dg.AssetSelection.assets(
@@ -510,8 +624,14 @@ full_pipeline_job = dg.define_asset_job(
         bronze_quality_gate,
         silver_dbt_models,
         silver_quality_gate,
+        ai_post_classifications,
+        gold_dbt_models,
+        gold_quality_gate,
     ),
-    description="End-to-end Bronze ingestion -> Bronze GX gate -> Silver dbt -> Silver GX gate.",
+    description=(
+        "End-to-end Bronze ingestion -> Bronze GX gate -> Silver dbt -> Silver GX gate -> AI "
+        "classification -> Gold dbt -> Gold GX gate (+ BI snapshot)."
+    ),
 )
 
 silver_only_job = dg.define_asset_job(
@@ -522,6 +642,18 @@ silver_only_job = dg.define_asset_job(
         silver_quality_gate,
     ),
     description="Re-run Bronze GX gate, Silver dbt transforms, and Silver GX gate on existing Bronze.",
+)
+
+ai_and_gold_job = dg.define_asset_job(
+    name="ai_and_gold_job",
+    selection=dg.AssetSelection.assets(ai_post_classifications, gold_dbt_models, gold_quality_gate),
+    description="AI classification -> Gold dbt -> Gold GX gate, for model swaps and AI updates.",
+)
+
+gold_only_job = dg.define_asset_job(
+    name="gold_only_job",
+    selection=dg.AssetSelection.assets(gold_dbt_models, gold_quality_gate),
+    description="Gold dbt -> Gold GX gate on existing Silver and predictions (fast Gold SQL iteration).",
 )
 
 pipeline_schedule = dg.ScheduleDefinition(
@@ -580,8 +712,10 @@ defs = dg.Definitions(
         silver_dbt_models,
         silver_quality_gate,
         ai_post_classifications,
+        gold_dbt_models,
+        gold_quality_gate,
     ],
-    jobs=[full_pipeline_job, silver_only_job],
+    jobs=[full_pipeline_job, silver_only_job, ai_and_gold_job, gold_only_job],
     schedules=[pipeline_schedule],
     sensors=[pipeline_failure_sensor],
     resources={"http_client": dg.ResourceDefinition.none_resource()},

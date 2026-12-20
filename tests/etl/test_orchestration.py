@@ -10,22 +10,37 @@ from pathlib import Path
 from typing import Any
 
 import dagster as dg
+import duckdb
 import httpx
+import pyarrow.parquet as pq
 from dagster._core.events import DagsterEvent, RunFailureReason
 from dagster._core.storage.dagster_run import DagsterRun, DagsterRunStatus
 from dagster._utils.error import SerializableErrorInfo
 
+from ai import runner as ai_runner
 from etl.config import EtlSettings
 from etl.orchestration import defs
 from etl.orchestration.definitions import (
+    ai_post_classifications,
     bronze_binance,
     bronze_mempool_space,
+    bronze_quality_gate,
     bronze_truth_social,
+    gold_dbt_models,
+    gold_quality_gate,
     pipeline_failure_sensor,
+    silver_dbt_models,
     silver_quality_gate,
 )
 from etl.quality import GateResult, save_stage_report
-from etl.transform import run_silver_transform
+from etl.transform import (
+    GOLD_MODELS,
+    QUARANTINE_MODELS,
+    SILVER_MODELS,
+    GoldTransformResult,
+    run_silver_transform,
+)
+from tests.etl.conftest import World
 
 
 def _set_orchestration_env(
@@ -80,13 +95,14 @@ def test_definitions_loadable_and_contains_expected_graph() -> None:
         "quarantine_truth_social_posts",
         "quarantine_mempool_blocks",
         "silver_quality_gate",
+        "ai_post_classifications",
+        "gold_quality_gate",
+        *GOLD_MODELS,
     }
     assert expected_assets.issubset(asset_keys)
 
-    full_job = defs.resolve_job_def("full_pipeline_job")
-    silver_job = defs.resolve_job_def("silver_only_job")
-    assert full_job is not None
-    assert silver_job is not None
+    for job in ("full_pipeline_job", "silver_only_job", "ai_and_gold_job", "gold_only_job"):
+        assert defs.resolve_job_def(job) is not None
 
     schedule = defs.resolve_schedule_def("pipeline_schedule")
     assert schedule.cron_schedule == "0 * * * *"
@@ -884,3 +900,157 @@ def test_dagster_forwarding_handler_and_context_access_guards() -> None:
     rec = logging.LogRecord("ingestion.test", logging.INFO, __file__, 1, "hello", (), None)
     handler.emit(rec)
     assert handled == [rec]
+
+
+def _job_keys(job: str) -> set[str]:
+    layer = defs.resolve_job_def(job).asset_layer
+    return {k.to_user_string() for k in layer.executable_asset_keys}
+
+
+def test_four_jobs_select_the_documented_assets() -> None:
+    bronze = {"bronze_truth_social", "bronze_binance", "bronze_mempool_space"}
+    silver = {"bronze_quality_gate", "silver_quality_gate", *SILVER_MODELS, *QUARANTINE_MODELS}
+    ai = {"ai_post_classifications"}
+    gold = {"gold_quality_gate", *GOLD_MODELS}
+    assert _job_keys("full_pipeline_job") == bronze | silver | ai | gold
+    assert _job_keys("silver_only_job") == silver
+    assert _job_keys("ai_and_gold_job") == ai | gold
+    assert _job_keys("gold_only_job") == gold
+
+
+def test_gold_lineage_and_groups() -> None:
+    graph = defs.resolve_asset_graph()
+
+    def parents(name: str) -> set[str]:
+        return {k.to_user_string() for k in graph.get(dg.AssetKey(name)).parent_keys}
+
+    for name in GOLD_MODELS:
+        assert parents(name) == {"silver_quality_gate", "ai_post_classifications"}
+        assert graph.get(dg.AssetKey(name)).group_name == "gold"
+    assert parents("gold_quality_gate") == set(GOLD_MODELS)
+    assert graph.get(dg.AssetKey("gold_quality_gate")).group_name == "quality"
+
+
+def _gold_env(monkeypatch: Any, world: World) -> Path:
+    """Point the orchestration at a Gold world with precomputed predictions (no Laya, no network)."""
+    world.set_env(monkeypatch)
+    monkeypatch.setenv("AI_AUTO_INFER", "false")
+    home = world.root / "dagster_home"
+    home.mkdir()
+    monkeypatch.setenv("DAGSTER_HOME", str(home))
+    return world.root / "reports" / "gx"
+
+
+def _meta(result: Any, asset: str) -> dict[str, Any]:
+    for event in result.get_asset_materialization_events():
+        if event.materialization.asset_key.to_user_string() == asset:
+            return {k: v.value for k, v in event.materialization.metadata.items()}
+    raise AssertionError(f"{asset} was not materialized")
+
+
+def _built_gold_world(world: World) -> None:
+    world.write_silver()
+    world.write_predictions("laya_base_v1")
+    world.run()
+
+
+def test_gold_only_job_builds_validates_and_publishes_the_snapshot(
+    fresh_world: World, monkeypatch: Any
+) -> None:
+    w = fresh_world
+    w.write_silver()
+    w.write_predictions("laya_base_v1")
+    reports = _gold_env(monkeypatch, w)
+
+    result = defs.resolve_job_def("gold_only_job").execute_in_process()
+    assert result.success
+
+    models = _meta(result, "fact_market_candles")
+    assert models["row_count"] == w.one("SELECT count(*) FROM fact_market_candles")
+    assert models["parquet_path"].endswith("fact_market_candles.parquet")
+    gate = _meta(result, "gold_quality_gate")
+    snapshot = Path(gate["bi_snapshot_path"])
+    assert snapshot == w.root / "gold" / "gold_bi.duckdb" and snapshot.is_file()
+    assert (reports / "latest_gold_report.json").is_file()
+    payload = json.loads((reports / "latest_report.json").read_text("utf-8"))
+    assert payload["overall_passed"] is True and payload["gold"]["passed"] is True
+
+
+def test_failed_gold_gate_blocks_the_snapshot_and_keeps_the_old_one(
+    fresh_world: World, monkeypatch: Any
+) -> None:
+    w = fresh_world
+    _built_gold_world(w)
+    reports = _gold_env(monkeypatch, w)
+    snapshot = w.root / "gold" / "gold_bi.duckdb"
+    snapshot.write_bytes(b"old snapshot")
+    con = duckdb.connect(str(w.gold_db))
+    try:
+        con.execute("DELETE FROM dim_post WHERE post_id = -1")
+    finally:
+        con.close()
+
+    result = dg.materialize([gold_quality_gate], raise_on_error=False)
+    assert not result.success
+    assert snapshot.read_bytes() == b"old snapshot"
+    payload = json.loads((reports / "latest_report.json").read_text("utf-8"))
+    assert payload["overall_passed"] is False and payload["gold"]["passed"] is False
+    stage = json.loads((reports / "latest_gold_report.json").read_text("utf-8"))
+    assert stage["overall_passed"] is False
+
+
+def test_gold_transform_failure_writes_the_failure_report(
+    fresh_world: World, monkeypatch: Any
+) -> None:
+    import etl.orchestration.definitions as orch_defs
+
+    reports = _gold_env(monkeypatch, fresh_world)
+    monkeypatch.setattr(
+        orch_defs,
+        "run_gold_transform",
+        lambda *a, **k: GoldTransformResult(False, {}, {}, "dbt run failed: boom"),
+    )
+    result = dg.materialize([gold_dbt_models], raise_on_error=False)
+    assert not result.success
+    payload = json.loads((reports / "latest_report.json").read_text("utf-8"))
+    assert payload["transform_error"] == "dbt run failed: boom"
+
+
+def test_combined_report_keeps_bronze_silver_and_gold_sections(
+    synthetic_bronze_dir: tuple[Path, datetime],
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    import etl.orchestration.definitions as orch_defs
+
+    bronze_dir, fixed_run_at = synthetic_bronze_dir
+    world = World(tmp_path)  # same layout as _set_orchestration_env
+    # a precomputed (empty) predictions file, so Laya is never loaded
+    predictions = world.ai / "classifications" / "laya_base_v1" / "predictions.parquet"
+    predictions.parent.mkdir(parents=True)
+    pq.write_table(ai_runner.SCHEMA.empty_table(), predictions)
+    world.set_env(monkeypatch)
+    paths = _set_orchestration_env(monkeypatch, bronze_dir=bronze_dir, tmp_path=tmp_path)
+    monkeypatch.setenv("AI_AUTO_INFER", "false")
+    monkeypatch.setattr(orch_defs, "_utcnow", lambda: fixed_run_at)
+
+    result = dg.materialize(
+        [
+            bronze_quality_gate,
+            silver_dbt_models,
+            silver_quality_gate,
+            ai_post_classifications,
+            gold_dbt_models,
+            gold_quality_gate,
+        ]
+    )
+    assert result.success
+
+    payload = json.loads((paths["reports"] / "latest_report.json").read_text("utf-8"))
+    assert payload["overall_passed"] is True
+    for stage in ("bronze", "silver", "gold"):
+        assert payload[stage]["passed"] is True
+    assert payload["quarantine_counts"]
+    for stage in ("bronze", "silver", "gold"):
+        assert (paths["reports"] / f"latest_{stage}_report.json").is_file()
+    assert (tmp_path / "gold" / "gold_bi.duckdb").is_file()

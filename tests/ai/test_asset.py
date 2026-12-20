@@ -26,15 +26,20 @@ def _meta(result):
     return {k: v.value for k, v in event.materialization.metadata.items()}
 
 
-def test_asset_is_registered_after_silver_gate_and_jobs_unchanged():
+def test_asset_is_registered_after_silver_gate_and_part_of_the_ai_jobs():
     node = defs.resolve_asset_graph().get(dg.AssetKey("ai_post_classifications"))
     assert {k.to_user_string() for k in node.parent_keys} == {"silver_quality_gate"}
     assert node.group_name == "ai"
-    for job in ("full_pipeline_job", "silver_only_job"):
+    for job, included in (
+        ("full_pipeline_job", True),
+        ("ai_and_gold_job", True),
+        ("silver_only_job", False),
+        ("gold_only_job", False),
+    ):
         keys = {
             k.to_user_string() for k in defs.resolve_job_def(job).asset_layer.executable_asset_keys
         }
-        assert "ai_post_classifications" not in keys
+        assert ("ai_post_classifications" in keys) is included
 
 
 def test_auto_infer_runs_incrementally(env):

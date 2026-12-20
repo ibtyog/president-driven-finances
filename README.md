@@ -30,8 +30,12 @@ uv run etl run --allow-missing-sources
 uv run etl transform
 uv run etl validate --stage all
 
+# Gold: dbt star schema -> Gold GX gate -> report -> BI snapshot (data/gold/gold_bi.duckdb, only on PASS)
+uv run etl gold
+
 # Dagster orchestration UI & daemon (http://127.0.0.1:3000)
-# Exposes full_pipeline_job (Bronze -> Silver + GX) and silver_only_job (Silver + GX on existing Bronze)
+# Jobs: full_pipeline_job (Bronze -> Silver -> AI -> Gold, each with its GX gate), silver_only_job,
+# ai_and_gold_job (AI -> Gold) and gold_only_job (Gold on existing Silver + predictions)
 uv run dagster dev -m etl.orchestration
 ```
 
@@ -51,6 +55,7 @@ Bronze Parquet files land under `data/bronze/`, persistent rotating ingestion lo
 - `SILVER_CANDLE_INTERVAL=30m` — Target Silver candle bucket size (`1m`, `5m`, `15m`, `30m`, `1h`, `4h`, `1d`).
 - `GOLD_DUCKDB_PATH=./data/gold/gold.duckdb` — DuckDB file with the Gold star schema (8 physical tables).
 - `GOLD_PARQUET_URI=./data/gold/parquet` — Parquet export of the Gold tables.
+- `GOLD_BI_DUCKDB_PATH=./data/gold/gold_bi.duckdb` — Validated read-only copy of `gold.duckdb`, published after the Gold gate passes (for Metabase).
 - `AI_DATA_DIR=./data/ai`, `AI_MODEL_VERSION=laya_base_v1` — Laya predictions that Gold reads (`classifications/<version>/predictions.parquet`).
 - `DAGSTER_HOME=./data/dagster` — Dagster instance state directory (must be an absolute path when set for `dagster dev`; leave unset locally to use a temporary instance, or set to `/app/data/dagster` in Docker).
 - `DAGSTER_CRON_SCHEDULE=0 * * * *` — UTC cron schedule for `pipeline_schedule` (`full_pipeline_job`).
@@ -58,7 +63,7 @@ Bronze Parquet files land under `data/bronze/`, persistent rotating ingestion lo
 
 ## Docker Usage
 
-Run either the Dagster orchestrator (full Bronze + Silver pipeline) or the standalone `ingestion` loop — **do not run both `dagster` and `ingestion` concurrently against the same `./data/bronze` directory**, because `dagster`'s `full_pipeline_job` already runs Bronze ingestion.
+Run either the Dagster orchestrator (full Bronze -> Silver -> AI -> Gold pipeline) or the standalone `ingestion` loop — **do not run both `dagster` and `ingestion` concurrently against the same `./data/bronze` directory**, because `dagster`'s `full_pipeline_job` already runs Bronze ingestion. The `dagster` image has no Laya: it runs with `AI_AUTO_INFER=false` and needs a precomputed `data/ai/classifications/<AI_MODEL_VERSION>/predictions.parquet` (see "Laya in Docker" in `ai/README.md`).
 
 ```bash
 # Start Dagster UI & daemon (http://localhost:3000)

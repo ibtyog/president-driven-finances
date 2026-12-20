@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -286,3 +287,16 @@ def run_gold_transform(
         con.close()
 
     return GoldTransformResult(True, row_counts, parquet_files)
+
+
+def publish_bi_snapshot(settings: EtlSettings) -> Path:
+    """Atomically copy the validated gold.duckdb to the lock-free BI snapshot (e.g. for Metabase)."""
+    snapshot = Path(settings.gold_bi_duckdb_path)
+    tmp = snapshot.with_name(snapshot.name + ".tmp")
+    snapshot.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        shutil.copyfile(settings.gold_duckdb_path, tmp)
+        os.replace(tmp, snapshot)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return snapshot

@@ -70,12 +70,29 @@ to the post as published. To re-classify everything, use a new model version.
 
 ## Dagster
 
-Asset `ai_post_classifications` (group `ai`) runs after `silver_quality_gate`. It is not yet part of
-`full_pipeline_job` / `silver_only_job` (wired in a separate step). Re-running with nothing new is a no-op that never loads the model.
+Asset `ai_post_classifications` (group `ai`) runs after `silver_quality_gate` and before the Gold assets. It is part of `full_pipeline_job`
+and `ai_and_gold_job` (not of `silver_only_job` / `gold_only_job`). Re-running with nothing new is a no-op that never loads the model.
+
+**First full run:** `full_pipeline_job` classifies the whole backlog of posts, which takes a long time on a laptop. Run the backfill first
+(`uv run ai classify`, or copy a precomputed `predictions.parquet`) and only then turn on the hourly `pipeline_schedule`.
 
 With `AI_AUTO_INFER=false` (small CPU/RAM machines using a `predictions.parquet` computed elsewhere, e.g. Colab) nothing
 imports `torch`/`laya`: the asset checks that the file exists and matches the schema, and reports the number of
 unclassified posts as metadata.
+
+## Laya in Docker
+
+**Today:** the `dagster` service runs *without* Laya. The image is built without the `ai` extra and `docker-compose.yml` sets `AI_AUTO_INFER: "false"`,
+so `ai_post_classifications` only validates the precomputed `./data/ai/classifications/<AI_MODEL_VERSION>/predictions.parquet` from the mounted `./data`
+(and fails with a clear message when the file is missing). Produce the file on the host (`uv run ai classify`) or elsewhere (e.g. Colab).
+
+**To run Laya inside the container** (not tested):
+
+1. Add `--extra ai` to both `uv sync` lines in `etl/Dockerfile` (the image grows by several GB).
+2. Do not bake the model weights into the image. Set `HF_HOME=/app/data/hf-cache` for the service, so the pinned model is downloaded once to the mounted volume.
+   A fine-tuned checkpoint also lives in the volume (`data/ai/models/`, or `AI_MODEL_PATH`). The image then holds only code and libraries, and a model change needs no rebuild.
+3. Set `AI_AUTO_INFER: "true"` for the service.
+4. GPU: install the NVIDIA Container Toolkit on the host and add `gpus: all` to the service. Docker on a Mac has no MPS, so there it runs on CPU.
 
 ## Fine-tuned model (`laya_ft_v1`)
 

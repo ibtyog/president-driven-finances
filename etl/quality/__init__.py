@@ -5,6 +5,7 @@ from etl.quality.gates import (
     GateResult,
     TableGateResult,
     run_bronze_validation,
+    run_gold_validation,
     run_silver_validation,
 )
 from etl.quality.report import (
@@ -21,6 +22,7 @@ __all__ = [
     "gate_result_from_dict",
     "load_run_stage_result",
     "run_bronze_validation",
+    "run_gold_validation",
     "run_silver_validation",
     "save_stage_report",
     "write_validation_report",
