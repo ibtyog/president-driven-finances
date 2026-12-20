@@ -50,6 +50,14 @@ def test_auto_infer_runs_incrementally(env):
     assert spy.calls == 1
 
 
+def test_progress_is_visible_in_dagster_logs(env):
+    with dg.instance_for_test() as instance:
+        result = dg.materialize([ai_post_classifications], instance=instance)
+        records = instance.event_log_storage.get_records_for_run(result.run_id).records
+    messages = [r.event_log_entry.user_message for r in records]
+    assert any("Classified 2/2 new posts" in m for m in messages)
+
+
 def test_auto_infer_off_validates_without_inference(env, monkeypatch):
     tmp_path, spy = env
     runner.run_classification(make_settings(tmp_path), spy)
