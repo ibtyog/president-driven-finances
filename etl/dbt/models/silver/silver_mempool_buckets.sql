@@ -50,7 +50,16 @@ labeled AS (
                  OR avg_block_utilization_pct >= 0.90
             THEN 'Moderate'
             ELSE 'Low'
-        END AS congestion_level
+        END AS congestion_level,
+        CASE
+            WHEN median_fee_sat_vb IS NULL THEN 'Unknown'
+            -- mempool.space rounds sub-1 sat/vB medians to 0, so this NULL means no fee pressure
+            WHEN avg_fee_urgency_spread IS NULL AND median_fee_sat_vb = 0 THEN 'Flat_Queue'
+            WHEN avg_fee_urgency_spread IS NULL THEN 'Unknown'
+            WHEN avg_fee_urgency_spread < {{ var('mempool_spread_p25') }} THEN 'Flat_Queue'
+            WHEN avg_fee_urgency_spread <= {{ var('mempool_spread_p95') }} THEN 'Priority_Premium'
+            ELSE 'Panic_Outbidding'
+        END AS fee_urgency_spread_band
     FROM bucketed
 )
 SELECT
@@ -66,6 +75,7 @@ SELECT
     fee_regime,
     block_utilization_band,
     congestion_level,
+    fee_urgency_spread_band,
     (
         congestion_level IN ('High', 'Critical')
         AND fee_regime IN ('Elevated', 'Spike')
