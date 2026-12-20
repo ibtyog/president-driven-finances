@@ -6,7 +6,7 @@ Event-study BI pipeline analyzing Donald Trump's Truth Social activity and crypt
 
 - `ingestion/` — Part 1 data collection (Truth Social archive, Binance 1m klines, and Mempool.space Bitcoin blocks → Bronze Parquet)
 - `etl/` — DuckDB/dbt Silver & Quarantine transformations, Great Expectations quality gates, `etl` CLI runner, and Dagster orchestration (`etl/orchestration/`)
-- `ai/` — Skeleton reserved for 1–2 future NLP/ML modules
+- `ai/` — Laya post classification (topic + market sentiment) into versioned Parquet; see [`ai/README.md`](ai/README.md) (`uv sync --extra ai`, `uv run ai classify`)
 - `tests/` — Automated test suite
 - `docs/` — Architecture decision records and implementation plans
 

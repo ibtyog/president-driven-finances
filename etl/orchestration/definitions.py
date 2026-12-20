@@ -13,6 +13,8 @@ import httpx
 import pyarrow.parquet as pq
 from dagster import AssetExecutionContext, RunFailureSensorContext
 
+from ai import runner as ai_runner
+from ai.config import AISettings
 from etl.config import EtlSettings
 from etl.orchestration.config import OrchestrationSettings
 from etl.quality import (
@@ -172,22 +174,23 @@ class _DagsterForwardingHandler(logging.Handler):
 
 
 @contextmanager
-def _forward_ingestion_logs(
+def _forward_logs(
     context: AssetExecutionContext,
+    logger_name: str,
     level: int = logging.INFO,
 ) -> Iterator[None]:
-    """Attach a temporary handler to ``ingestion`` logger to forward logs to Dagster UI."""
-    ingestion_logger = logging.getLogger("ingestion")
-    prev_level = ingestion_logger.level
+    """Attach a temporary handler to ``logger_name`` to forward logs to Dagster UI."""
+    source_logger = logging.getLogger(logger_name)
+    prev_level = source_logger.level
     handler = _DagsterForwardingHandler(context, level=level)
-    if ingestion_logger.getEffectiveLevel() > level:
-        ingestion_logger.setLevel(level)
-    ingestion_logger.addHandler(handler)
+    if source_logger.getEffectiveLevel() > level:
+        source_logger.setLevel(level)
+    source_logger.addHandler(handler)
     try:
         yield
     finally:
-        ingestion_logger.removeHandler(handler)
-        ingestion_logger.setLevel(prev_level)
+        source_logger.removeHandler(handler)
+        source_logger.setLevel(prev_level)
 
 
 def _run_bronze_connector(
@@ -207,7 +210,7 @@ def _run_bronze_connector(
             headers={"User-Agent": "pdf-ingestion/0.1"},
         )
     )
-    with client_ctx as active_client, _forward_ingestion_logs(context):
+    with client_ctx as active_client, _forward_logs(context, "ingestion"):
         result = connector.run(storage, state, settings, active_client)
 
     context.log.info(
@@ -468,6 +471,36 @@ def silver_quality_gate(context: AssetExecutionContext) -> dg.MaterializeResult:
     )
 
 
+@dg.asset(deps=[silver_quality_gate], group_name="ai")
+def ai_post_classifications(context: AssetExecutionContext) -> dg.MaterializeResult:
+    """Classify Silver text posts with the configured model version (or validate precomputed ones)."""
+    settings = AISettings()
+    version = settings.ai_model_version
+    try:
+        with _forward_logs(context, "ai"):
+            new = ai_runner.run_classification(settings).new if settings.ai_auto_infer else 0
+        check = ai_runner.validate_predictions(settings)
+    except ImportError as exc:
+        raise dg.Failure(
+            description=f"{exc} Install the AI extra (`uv sync --extra ai`) or set AI_AUTO_INFER=false."
+        ) from exc
+    except (ValueError, FileNotFoundError) as exc:
+        raise dg.Failure(
+            description=f"AI classification failed: {exc}. Run `uv run ai classify` or provide a valid "
+            "predictions.parquet (see ai/README.md)."
+        ) from exc
+
+    return dg.MaterializeResult(
+        metadata={
+            "model_version": version,
+            "newly_classified": new,
+            "total": check.classified,
+            "unclassified": check.unclassified,
+            "path": str(check.path),
+        }
+    )
+
+
 full_pipeline_job = dg.define_asset_job(
     name="full_pipeline_job",
     selection=dg.AssetSelection.assets(
@@ -546,6 +579,7 @@ defs = dg.Definitions(
         bronze_quality_gate,
         silver_dbt_models,
         silver_quality_gate,
+        ai_post_classifications,
     ],
     jobs=[full_pipeline_job, silver_only_job],
     schedules=[pipeline_schedule],
