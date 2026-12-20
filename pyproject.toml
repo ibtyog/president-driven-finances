@@ -46,6 +46,15 @@ ingest = "ingestion.cli:main"
 etl = "etl.cli:main"
 ai = "ai.cli:main"
 
+# PyPI ships a CPU-only torch for Windows; macOS (MPS) and Linux (CUDA) wheels on PyPI are fine.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cuda", marker = "sys_platform == 'win32'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cuda"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
 from ai.models.base import Prediction
 from ai.registry import QUESTIONS, ModelSpec
+
+logger = logging.getLogger(__name__)
 
 
 def _rescale(probs: dict[str, float], temperature: float) -> dict[str, float]:
@@ -41,6 +44,7 @@ class LayaClassifier:
     def predict_batch(self, texts: list[str]) -> list[Prediction]:
         if self._agent is None:
             self._agent = self._load()
+            logger.info("Laya %s running on %s", self._spec.version, self._agent.device)
         results = self._agent.predict_batch(
             texts,
             QUESTIONS,
