@@ -31,6 +31,8 @@ vars:
   mempool_fee_p95: 4.0
   mempool_weight_p25: 3993039
   mempool_weight_p75: 3994080
+  mempool_spread_p25: 77.5
+  mempool_spread_p95: 500.0
 
 models:
   pdf_dbt:

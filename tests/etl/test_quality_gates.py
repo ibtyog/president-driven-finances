@@ -161,6 +161,28 @@ def test_silver_gate_fails_on_injected_violation(synthetic_bronze_dir, tmp_path)
     assert mempool_table_res.passed is False
 
 
+@pytest.mark.parametrize("bad_value", ["Not_A_Band", None, "drop_column"])
+def test_silver_gate_rejects_invalid_fee_urgency_spread_band(
+    synthetic_bronze_dir, tmp_path, bad_value
+):
+    bronze_dir, run_at = synthetic_bronze_dir
+    settings = _make_settings(bronze_dir, tmp_path)
+    transform_res = run_silver_transform(settings, run_at_utc=run_at)
+    assert transform_res.success is True, transform_res.error
+
+    path = transform_res.silver_files["silver_mempool_buckets"]
+    df = pd.read_parquet(path)
+    if bad_value == "drop_column":
+        df = df.drop(columns="fee_urgency_spread_band")
+    else:
+        df.loc[0, "fee_urgency_spread_band"] = bad_value
+    df.to_parquet(path)
+
+    silver_result = run_silver_validation(settings, run_at_utc=run_at)
+    assert silver_result.passed is False
+    assert any("fee_urgency_spread_band" in err for err in silver_result.errors)
+
+
 def test_silver_gate_fails_on_invalid_ohlc(synthetic_bronze_dir, tmp_path):
     bronze_dir, run_at = synthetic_bronze_dir
     settings = _make_settings(bronze_dir, tmp_path)

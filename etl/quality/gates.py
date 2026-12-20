@@ -25,6 +25,7 @@ CONTENT_FORMATS: tuple[str, ...] = ("Text_Only", "Media_And_Text", "Media_Only",
 FEE_REGIMES: tuple[str, ...] = ("Unknown", "Cheap", "Normal", "Elevated", "Spike")
 UTILIZATION_BANDS: tuple[str, ...] = ("Unknown", "Under_P25", "Normal_IQR", "Near_Full_Cap")
 CONGESTION_LEVELS: tuple[str, ...] = ("Unknown", "Low", "Moderate", "High", "Critical")
+SPREAD_BANDS: tuple[str, ...] = ("Unknown", "Flat_Queue", "Priority_Premium", "Panic_Outbidding")
 
 
 def _load_asset_metadata_sets(
@@ -627,6 +628,7 @@ def _silver_specs() -> dict[str, tuple[tuple[str, ...], list[Any]]]:
                 "fee_regime",
                 "block_utilization_band",
                 "congestion_level",
+                "fee_urgency_spread_band",
                 "is_settlement_bottleneck",
             ),
             [
@@ -651,6 +653,9 @@ def _silver_specs() -> dict[str, tuple[tuple[str, ...], list[Any]]]:
                 ),
                 gx.expectations.ExpectColumnValuesToBeInSet(
                     column="congestion_level", value_set=list(CONGESTION_LEVELS), meta=crit
+                ),
+                gx.expectations.ExpectColumnValuesToBeInSet(
+                    column="fee_urgency_spread_band", value_set=list(SPREAD_BANDS), meta=crit
                 ),
             ],
         ),

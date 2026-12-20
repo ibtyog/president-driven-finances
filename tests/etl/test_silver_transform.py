@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import shutil
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import duckdb
 import pyarrow.parquet as pq
@@ -16,6 +17,7 @@ from etl.transform import (
     discover_bronze_sources,
     run_silver_transform,
 )
+from tests.etl.conftest import _build_mempool_table, _write_parquet
 
 
 def test_silver_transform_end_to_end_and_quarantine(synthetic_bronze_dir, tmp_path):
@@ -134,6 +136,56 @@ def test_silver_transform_end_to_end_and_quarantine(synthetic_bronze_dir, tmp_pa
             assert table_types.get(model) == "VIEW"
     finally:
         con.close()
+
+
+def test_mempool_buckets_discretize_fee_urgency_spread(synthetic_bronze_dir, tmp_path):
+    bronze_dir, run_at = synthetic_bronze_dir
+    cases = [
+        ({"medianFee": 1.0, "feeRange": [1.0, 77.4]}, "Flat_Queue"),
+        ({"medianFee": 1.0, "feeRange": [1.0, 77.5]}, "Priority_Premium"),
+        ({"medianFee": 1.0, "feeRange": [1.0, 500.0]}, "Priority_Premium"),
+        ({"medianFee": 1.0, "feeRange": [1.0, 500.1]}, "Panic_Outbidding"),
+        # medianFee rounded down to 0 by the API: spread is NULL but there is no fee pressure
+        ({"medianFee": 0.0, "feeRange": [0.0, 120.0]}, "Flat_Queue"),
+        # feeRange / medianFee missing: the spread was never measured
+        ({"medianFee": 1.0}, "Unknown"),
+        ({"feeRange": [1.0, 5.0]}, "Unknown"),
+    ]
+    first_slot = datetime(2025, 1, 20, 0, 0, tzinfo=UTC)
+    slots = [first_slot + timedelta(minutes=30 * i) for i in range(len(cases))]
+    blocks = [
+        {
+            "id": f"{870000 + i:064x}",
+            "height": 870000 + i,
+            "timestamp": int(slot.timestamp()),
+            "tx_count": 3000,
+            "size": 1_500_000,
+            "weight": 3_993_500,
+            "extras_json": json.dumps(extras),
+        }
+        for i, (slot, (extras, _)) in enumerate(zip(slots, cases, strict=True))
+    ]
+    _write_parquet(
+        bronze_dir / "mempool_space" / "date=2025-01-20" / "blocks_870000_870006.parquet",
+        _build_mempool_table(blocks, ingested_at=run_at),
+    )
+    settings = EtlSettings(
+        _env_file=None,
+        bronze_uri=str(bronze_dir),
+        silver_uri=str(tmp_path / "silver"),
+        quarantine_uri=str(tmp_path / "quarantine"),
+        duckdb_path=str(tmp_path / "pdf.duckdb"),
+    )
+
+    res = run_silver_transform(settings, run_at_utc=run_at)
+    assert res.success is True, res.error
+
+    buckets = pq.read_table(res.silver_files["silver_mempool_buckets"]).to_pylist()
+    by_slot = {row["slot_start_utc"]: row for row in buckets}
+    assert by_slot[slots[0]]["avg_fee_urgency_spread"] == 77.4
+    assert [by_slot[slot].get("fee_urgency_spread_band") for slot in slots] == [
+        band for _, band in cases
+    ]
 
 
 def test_silver_transform_is_idempotent_on_rerun(synthetic_bronze_dir, tmp_path):
