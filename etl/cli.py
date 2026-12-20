@@ -1,4 +1,4 @@
-"""CLI entrypoint and end-to-end runner for Bronze validation, Silver dbt transforms, and Silver gates."""
+"""CLI entrypoint and end-to-end runner for Bronze validation, Silver and Gold dbt transforms, and quality gates."""
 
 from __future__ import annotations
 
@@ -13,10 +13,16 @@ from etl.config import EtlSettings
 from etl.quality import (
     GateResult,
     run_bronze_validation,
+    run_gold_validation,
     run_silver_validation,
     write_validation_report,
 )
-from etl.transform import TransformResult, run_silver_transform
+from etl.transform import (
+    TransformResult,
+    publish_bi_snapshot,
+    run_gold_transform,
+    run_silver_transform,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -172,9 +178,12 @@ def _run_validate(settings: EtlSettings, stage: str, *, allow_missing_sources: b
         if stage in ("silver", "all")
         else None
     )
-    for gate in (bronze_result, silver_result):
-        if gate is not None:
-            _log_gate_result(gate)
+    gold_result = (
+        run_gold_validation(settings, run_at_utc=run_at) if stage in ("gold", "all") else None
+    )
+    results = [gate for gate in (bronze_result, silver_result, gold_result) if gate is not None]
+    for gate in results:
+        _log_gate_result(gate)
 
     report_json, report_html = write_validation_report(
         settings.gx_reports_dir,
@@ -182,16 +191,43 @@ def _run_validate(settings: EtlSettings, stage: str, *, allow_missing_sources: b
         silver_result=silver_result,
         quarantine_counts={},
         run_at_utc=run_at,
+        gold_result=gold_result,
     )
     logger.info("Validation reports written to %s and %s", report_json, report_html)
-    results = [gate for gate in (bronze_result, silver_result) if gate is not None]
     return 0 if all(gate.passed for gate in results) else 1
+
+
+def _run_gold(settings: EtlSettings, *, full_refresh: bool) -> int:
+    """Gold dbt transform -> Gold GX gate -> report -> BI snapshot (only when the gate passes)."""
+    run_at = _utcnow()
+    transform = run_gold_transform(settings, run_at_utc=run_at, full_refresh=full_refresh)
+    gate = run_gold_validation(settings, run_at_utc=run_at) if transform.success else None
+    if gate is None:
+        logger.error("Gold dbt transform failed: %s", transform.error)
+    else:
+        _log_gate_result(gate)
+    report_json, report_html = write_validation_report(
+        settings.gx_reports_dir,
+        bronze_result=None,
+        silver_result=None,
+        quarantine_counts={},
+        run_at_utc=run_at,
+        transform_error=None
+        if transform.success
+        else transform.error or "Gold dbt transform failed",
+        gold_result=gate,
+    )
+    logger.info("Validation reports written to %s and %s", report_json, report_html)
+    if gate is None or not gate.passed:
+        return 1
+    logger.info("BI snapshot published to %s", publish_bi_snapshot(settings))
+    return 0
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="etl",
-        description="Validate Bronze Parquet, run dbt-duckdb Silver transforms, and validate Silver outputs.",
+        description="Validate Bronze Parquet, run dbt-duckdb Silver and Gold transforms, and validate their outputs.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -210,6 +246,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Run dbt seed and dbt run to materialize Silver and Quarantine Parquets",
     )
 
+    gold_cmd = subparsers.add_parser(
+        "gold",
+        help="Run Gold dbt transform -> Gold GX gate -> report -> BI snapshot (on PASS)",
+    )
+    gold_cmd.add_argument(
+        "--full-refresh",
+        action="store_true",
+        help="Rebuild the incremental fact from scratch (after changed thresholds or older Silver corrections).",
+    )
+
     validate_cmd = subparsers.add_parser(
         "validate",
         help="Run Great Expectations quality gates and write JSON/HTML reports",
@@ -217,7 +263,7 @@ def _build_parser() -> argparse.ArgumentParser:
     validate_cmd.add_argument(
         "--stage",
         required=True,
-        choices=["bronze", "silver", "all"],
+        choices=["bronze", "silver", "gold", "all"],
         help="Validation stage to execute",
     )
     validate_cmd.add_argument(
@@ -252,6 +298,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             res.quarantine_row_counts,
         )
         return 0
+
+    if args.command == "gold":
+        return _run_gold(settings, full_refresh=args.full_refresh)
 
     return _run_validate(
         settings,

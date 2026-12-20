@@ -26,6 +26,10 @@ def _set_etl_env(monkeypatch, bronze_dir, tmp_path) -> dict[str, object]:
     monkeypatch.setenv("QUARANTINE_URI", str(paths["quarantine"]))
     monkeypatch.setenv("GX_REPORTS_DIR", str(paths["reports"]))
     monkeypatch.setenv("DUCKDB_PATH", str(paths["duckdb"]))
+    monkeypatch.setenv("GOLD_DUCKDB_PATH", str(tmp_path / "gold" / "gold.duckdb"))
+    monkeypatch.setenv("GOLD_BI_DUCKDB_PATH", str(tmp_path / "gold" / "gold_bi.duckdb"))
+    monkeypatch.setenv("GOLD_PARQUET_URI", str(tmp_path / "gold" / "parquet"))
+    monkeypatch.setenv("AI_DATA_DIR", str(tmp_path / "ai"))
     return paths
 
 
@@ -102,11 +106,18 @@ def test_cli_validate_and_transform_subcommands(synthetic_bronze_dir, tmp_path, 
     assert silver_only["bronze"] is None
     assert silver_only["silver"]["passed"] is True
 
-    assert main(["validate", "--stage", "all"]) == 0
+    assert main(["validate", "--stage", "all"]) == 1  # no Gold warehouse built yet
     both = json.loads((paths["reports"] / "latest_report.json").read_text(encoding="utf-8"))
-    assert both["overall_passed"] is True
+    assert both["overall_passed"] is False
     assert both["bronze"]["passed"] is True
     assert both["silver"]["passed"] is True
+    assert both["gold"]["passed"] is False
+
+    assert main(["gold"]) == 0  # builds Gold from the Silver Parquet
+    assert main(["validate", "--stage", "all"]) == 0
+    everything = json.loads((paths["reports"] / "latest_report.json").read_text(encoding="utf-8"))
+    assert everything["overall_passed"] is True
+    assert everything["gold"]["passed"] is True
 
     with pytest.raises(SystemExit) as exc:
         main(["--help"])

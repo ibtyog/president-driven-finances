@@ -32,6 +32,14 @@ services:
       QUARANTINE_URI: /app/data/quarantine
       GX_REPORTS_DIR: /app/data/reports/gx
       DUCKDB_PATH: /app/data/pdf.duckdb
+      GOLD_DUCKDB_PATH: /app/data/gold/gold.duckdb
+      GOLD_BI_DUCKDB_PATH: /app/data/gold/gold_bi.duckdb
+      GOLD_PARQUET_URI: /app/data/gold/parquet
+      AI_DATA_DIR: /app/data/ai
+      AI_MODEL_VERSION: ${AI_MODEL_VERSION:-laya_base_v1}
+      # The image has no Laya (no `ai` extra): Gold reads a precomputed predictions.parquet from ./data/ai.
+      # To run Laya in the container see "Laya in Docker" in ai/README.md.
+      AI_AUTO_INFER: "false"
     volumes:
       - ./data:/app/data
     restart: unless-stopped

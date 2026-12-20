@@ -138,25 +138,34 @@ def test_synthetic_bronze_fixture_writes_expected_schemas(synthetic_bronze_dir):
 
 
 def test_gold_and_ai_settings_defaults_blank_validation_and_dbt_vars(monkeypatch):
-    for name in ("GOLD_DUCKDB_PATH", "GOLD_PARQUET_URI", "AI_DATA_DIR", "AI_MODEL_VERSION"):
+    for name in (
+        "GOLD_DUCKDB_PATH",
+        "GOLD_BI_DUCKDB_PATH",
+        "GOLD_PARQUET_URI",
+        "AI_DATA_DIR",
+        "AI_MODEL_VERSION",
+    ):
         monkeypatch.delenv(name, raising=False)
     s = EtlSettings(_env_file=None)
     assert s.gold_duckdb_posix() == "./data/gold/gold.duckdb"
+    assert s.gold_bi_duckdb_posix() == "./data/gold/gold_bi.duckdb"
     assert s.gold_parquet_posix() == "./data/gold/parquet"
     assert s.ai_data_posix() == "./data/ai"
     assert s.ai_model_version == "laya_base_v1"
 
-    for field in ("gold_duckdb_path", "gold_parquet_uri", "ai_data_dir"):
+    for field in ("gold_duckdb_path", "gold_bi_duckdb_path", "gold_parquet_uri", "ai_data_dir"):
         with pytest.raises(ValidationError):
             EtlSettings(_env_file=None, **{field: "  "})
 
     custom = EtlSettings(
         _env_file=None,
         gold_duckdb_path=r".\g\gold.duckdb",
+        gold_bi_duckdb_path=r".\g\gold_bi.duckdb",
         ai_data_dir=r".\ai\\",
         ai_model_version="laya_ft_v1",
     )
     assert custom.gold_duckdb_posix() == "./g/gold.duckdb"
+    assert custom.gold_bi_duckdb_posix() == "./g/gold_bi.duckdb"
     assert custom.ai_data_posix() == "./ai"
 
     gold_vars = custom.dbt_vars(has_predictions=False)

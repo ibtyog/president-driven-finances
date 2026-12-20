@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from etl.config import EtlSettings
+from etl.transform import run_gold_transform
 from ingestion.sources.binance import BINANCE_KLINE_ARROW_SCHEMA, _klines_to_arrow
 from ingestion.sources.mempool_space import MEMPOOL_BLOCK_ARROW_SCHEMA
 from ingestion.sources.truth_social import TRUTH_SOCIAL_ARROW_SCHEMA, _records_to_arrow
@@ -461,3 +465,300 @@ def synthetic_bronze_dir(tmp_path: Path) -> tuple[Path, datetime]:
     )
 
     return bronze_dir, fixed_run_at_utc
+
+
+# --- Gold warehouse world: handcrafted Silver + AI inputs shared by the Gold test modules ---
+TS = pa.timestamp("us", tz="UTC")
+D18, D24 = pa.decimal128(18, 8), pa.decimal128(24, 8)
+T0 = datetime(2025, 1, 21, tzinfo=UTC)  # Tuesday, New York is on EST
+BTC_BASE, TRUMP_BASE = 100_000, 30
+TRUMP_GAP = 68  # slot index of 2025-01-22 10:00 UTC, missing for TRUMP only
+
+# (congestion, fee regime, block utilization band, urgency band, bottleneck, empty blocks, fee)
+ARCHETYPES = [
+    ("Low", "Cheap", "Under_P25", "Flat_Queue", False, 0, 0.5),
+    ("High", "Spike", "Near_Full_Cap", "Panic_Outbidding", True, 0, 8.0),
+    ("Moderate", "Normal", "Normal_IQR", "Priority_Premium", False, 1, 1.5),
+    ("Unknown", "Unknown", "Unknown", "Unknown", False, 0, None),
+]
+
+# id, published (UTC), content_format, post_type, has_media, domain
+POSTS = [
+    ("113000000000001001", "2025-01-21 14:35", "Text_Only", "Original", False, "none"),
+    ("113000000000001002", "2025-01-21 14:40", "Text_Only", "Original", False, "none"),
+    ("113000000000001003", "2025-01-21 15:05", "Media_And_Text", "Original", True, "none"),
+    ("113000000000001004", "2025-01-21 16:05", "Media_Only", "Original", True, "none"),
+    ("113000000000001005", "2025-01-22 09:35", "URL_Only", "Original", False, "wsj.com"),
+    ("113000000000001006", "2025-01-22 10:35", "Text_Only", "ReTruth", False, "none"),
+    ("113000000000001007", "2025-01-22 20:05", "Text_Only", "Original", False, "none"),
+    ("113000000000001008", "2025-01-23 18:05", "Text_Only", "Original", False, "none"),
+    ("113000000000001009", "2025-01-23 18:10", "Text_Only", "Original", False, "none"),
+]
+PID = {n: f"11300000000000{n}" for n in range(1001, 1010)}
+
+# post number -> (topic, topic confidence, sentiment, sentiment confidence)
+PREDICTIONS = {
+    1001: ("Crypto", 0.96, "Positive", 0.53),
+    1002: ("General_Politics", 0.90, "Neutral", 0.90),
+    1003: ("Tariffs_And_Trade", 0.90, "Neutral", 0.85),
+    1007: ("Fed_And_Economy", 0.6999, "Negative", 0.70),
+    1008: ("General_Politics", 0.70, "Positive", 0.95),
+}
+FT_PREDICTIONS = {**PREDICTIONS, 1001: ("Fed_And_Economy", 0.95, "Negative", 0.95)}
+
+TABLES = {
+    "dim_time",
+    "dim_asset",
+    "dim_post",
+    "dim_bitcoin_network",
+    "fact_market_candles",
+    "agg_daily_market_summary",
+    "agg_narrative_market_impact",
+    "agg_post_event_study",
+}
+
+
+def _utc(text: str) -> datetime:
+    return datetime.fromisoformat(text).replace(tzinfo=UTC)
+
+
+class World:
+    """Handcrafted Silver + AI inputs and the Gold warehouse built from them."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.silver = root / "silver"
+        self.gold_db = root / "gold" / "gold.duckdb"
+        self.parquet = root / "gold" / "parquet"
+        self.ai = root / "ai"
+
+    def settings(self, model_version: str = "laya_base_v1", **extra) -> EtlSettings:
+        values = {
+            "bronze_uri": str(self.root / "bronze"),
+            "silver_uri": str(self.silver),
+            "quarantine_uri": str(self.root / "quarantine"),
+            "duckdb_path": str(self.root / "pdf.duckdb"),
+            "gold_duckdb_path": str(self.gold_db),
+            "gold_parquet_uri": str(self.parquet),
+            "gold_bi_duckdb_path": str(self.root / "gold" / "gold_bi.duckdb"),
+            "gx_reports_dir": str(self.root / "reports" / "gx"),
+            "ai_data_dir": str(self.ai),
+            "ai_model_version": model_version,
+            **extra,
+        }
+        return EtlSettings(_env_file=None, **values)
+
+    def set_env(self, monkeypatch, **extra) -> EtlSettings:
+        """Point the ETL environment variables (CLI, Dagster assets) at this world."""
+        settings = self.settings(**extra)
+        for name, value in settings.model_dump().items():
+            if name.endswith(("_uri", "_path", "_dir", "_version")):
+                monkeypatch.setenv(name.upper(), str(value))
+        return settings
+
+    def run(self, model_version: str = "laya_base_v1"):
+        res = run_gold_transform(self.settings(model_version))
+        assert res.success, res.error
+        return res
+
+    def q(self, sql: str) -> list[tuple]:
+        con = duckdb.connect(str(self.gold_db), read_only=True)
+        try:
+            return con.execute(sql).fetchall()
+        finally:
+            con.close()
+
+    def one(self, sql: str):
+        return self.q(sql)[0][0]
+
+    def silver_q(self, sql: str) -> list[tuple]:
+        con = duckdb.connect()
+        try:
+            con.execute(
+                f"CREATE VIEW c AS SELECT * FROM '{self.silver}/silver_binance_candles.parquet'"
+            )
+            return con.execute(sql).fetchall()
+        finally:
+            con.close()
+
+    def write_silver(self, days: int = 3, corrections: dict | None = None) -> None:
+        corrections = corrections or {}
+        self.silver.mkdir(parents=True, exist_ok=True)
+        end = T0 + timedelta(days=days)
+        rows = []
+        for sym, base, step in (
+            ("BTC", BTC_BASE, Decimal(1)),
+            ("TRUMP", TRUMP_BASE, Decimal("0.1")),
+        ):
+            for i in range(48 * days):
+                if sym == "TRUMP" and i == TRUMP_GAP:
+                    continue
+                o = Decimal(base) + step * i
+                c = {
+                    "asset_symbol": sym,
+                    "slot_start_utc": T0 + timedelta(minutes=30 * i),
+                    "open_price": o,
+                    "high_price": o + 3,
+                    "low_price": o - 1,
+                    "close_price": o + 2,
+                    "volume": Decimal(10 + i),
+                    "quote_asset_volume": Decimal((10 + i) * 1000),
+                    "number_of_trades": 100 + i,
+                    "taker_buy_base_asset_volume": Decimal(10 + i) * Decimal("0.4"),
+                    "taker_buy_quote_asset_volume": Decimal((10 + i) * 400),
+                    "candle_count": 30,
+                    "expected_candle_count": 30,
+                    "is_complete_bucket": True,
+                    "range_pct": float(Decimal(4) / o),
+                }
+                c.update(corrections.get((sym, i), {}))
+                rows.append(c)
+        schema = pa.schema(
+            [
+                ("asset_symbol", pa.string()),
+                ("slot_start_utc", TS),
+                *[(n, D18) for n in ("open_price", "high_price", "low_price", "close_price")],
+                ("volume", D24),
+                ("quote_asset_volume", D24),
+                ("number_of_trades", pa.int64()),
+                ("taker_buy_base_asset_volume", D24),
+                ("taker_buy_quote_asset_volume", D24),
+                ("candle_count", pa.int64()),
+                ("expected_candle_count", pa.int64()),
+                ("is_complete_bucket", pa.bool_()),
+                ("range_pct", pa.float64()),
+            ]
+        )
+        pq.write_table(
+            pa.Table.from_pylist(rows, schema=schema),
+            self.silver / "silver_binance_candles.parquet",
+        )
+
+        posts = [p for p in POSTS if _utc(p[1]) < end]
+        first_in_slot = {}
+        for pid, published, *_ in sorted(posts, key=lambda p: (p[1], p[0])):
+            slot = _utc(published).replace(minute=_utc(published).minute // 30 * 30)
+            first_in_slot.setdefault(slot, pid)
+        post_rows = []
+        for pid, published, fmt, ptype, media, domain in posts:
+            at = _utc(published)
+            slot = at.replace(minute=at.minute // 30 * 30)
+            post_rows.append(
+                {
+                    "truth_post_id": pid,
+                    "published_at_utc": at,
+                    "slot_start_utc": slot,
+                    "content_clean": f"Post {pid} " + "x" * 400,
+                    "url": f"https://truthsocial.com/@realDonaldTrump/{pid}",
+                    "post_type": ptype,
+                    "has_media": media,
+                    "media_count": int(media),
+                    "linked_domain": domain,
+                    "content_format": fmt,
+                    "replies_count": 1,
+                    "reblogs_count": 2,
+                    "favourites_count": 3,
+                    "is_first_in_slot": first_in_slot[slot] == pid,
+                    "ingested_at": at,
+                }
+            )
+        post_schema = pa.schema(
+            [
+                ("truth_post_id", pa.string()),
+                ("published_at_utc", TS),
+                ("slot_start_utc", TS),
+                ("content_clean", pa.string()),
+                ("url", pa.string()),
+                ("post_type", pa.string()),
+                ("has_media", pa.bool_()),
+                ("media_count", pa.int32()),
+                ("linked_domain", pa.string()),
+                ("content_format", pa.string()),
+                ("replies_count", pa.int64()),
+                ("reblogs_count", pa.int64()),
+                ("favourites_count", pa.int64()),
+                ("is_first_in_slot", pa.bool_()),
+                ("ingested_at", TS),
+            ]
+        )
+        pq.write_table(
+            pa.Table.from_pylist(post_rows, schema=post_schema),
+            self.silver / "silver_truth_social_posts.parquet",
+        )
+
+        buckets = []
+        for i in range(48 * days):
+            if i % 20 == 0:  # no block mined in this slot
+                continue
+            cong, regime, band, urgency, bottleneck, empty, fee = ARCHETYPES[i % 4]
+            buckets.append(
+                {
+                    "slot_start_utc": T0 + timedelta(minutes=30 * i),
+                    "block_count": 3,
+                    "empty_block_count": empty,
+                    "tx_count_sum": 9000,
+                    "avg_weight_wu": 3_990_000.0,
+                    "max_weight_wu": 3_999_000,
+                    "avg_block_utilization_pct": 0.95,
+                    "median_fee_sat_vb": fee,
+                    "avg_fee_urgency_spread": 100.0,
+                    "fee_regime": regime,
+                    "block_utilization_band": band,
+                    "congestion_level": cong,
+                    "fee_urgency_spread_band": urgency,
+                    "is_settlement_bottleneck": bottleneck,
+                }
+            )
+        bucket_schema = pa.schema(
+            [
+                ("slot_start_utc", TS),
+                ("block_count", pa.int64()),
+                ("empty_block_count", pa.int64()),
+                ("tx_count_sum", pa.int64()),
+                ("avg_weight_wu", pa.float64()),
+                ("max_weight_wu", pa.int64()),
+                ("avg_block_utilization_pct", pa.float64()),
+                ("median_fee_sat_vb", pa.float64()),
+                ("avg_fee_urgency_spread", pa.float64()),
+                ("fee_regime", pa.string()),
+                ("block_utilization_band", pa.string()),
+                ("congestion_level", pa.string()),
+                ("fee_urgency_spread_band", pa.string()),
+                ("is_settlement_bottleneck", pa.bool_()),
+            ]
+        )
+        pq.write_table(
+            pa.Table.from_pylist(buckets, schema=bucket_schema),
+            self.silver / "silver_mempool_buckets.parquet",
+        )
+
+    def write_predictions(self, version: str, predictions: dict = PREDICTIONS) -> None:
+        rows = [
+            {
+                "truth_post_id": PID[n],
+                "content_hash": "h",
+                "model_version": version,
+                "topic_pred": topic,
+                "topic_confidence": tc,
+                "sentiment_pred": sent,
+                "sentiment_confidence": sc,
+                "min_confidence": min(tc, sc),
+            }
+            for n, (topic, tc, sent, sc) in predictions.items()
+        ]
+        path = self.ai / "classifications" / version / "predictions.parquet"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.Table.from_pylist(rows), path)
+
+
+@pytest.fixture(scope="module")
+def built(tmp_path_factory):
+    world = World(tmp_path_factory.mktemp("gold_world"))
+    world.write_silver()
+    world.write_predictions("laya_base_v1")
+    return world, world.run()
+
+
+@pytest.fixture
+def fresh_world(tmp_path):
+    return World(tmp_path)

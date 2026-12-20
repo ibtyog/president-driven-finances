@@ -33,6 +33,7 @@ class EtlSettings(BaseSettings):
     duckdb_path: str = "./data/pdf.duckdb"
     gold_duckdb_path: str = "./data/gold/gold.duckdb"
     gold_parquet_uri: str = "./data/gold/parquet"
+    gold_bi_duckdb_path: str = "./data/gold/gold_bi.duckdb"
     ai_data_dir: str = "./data/ai"
     ai_model_version: str = "laya_base_v1"
 
@@ -57,6 +58,7 @@ class EtlSettings(BaseSettings):
         "duckdb_path",
         "gold_duckdb_path",
         "gold_parquet_uri",
+        "gold_bi_duckdb_path",
         "ai_data_dir",
     )
     @classmethod
@@ -138,6 +140,10 @@ class EtlSettings(BaseSettings):
     def gold_duckdb_posix(self) -> str:
         """Return gold_duckdb_path normalized with forward slashes."""
         return _normalize_posix(self.gold_duckdb_path)
+
+    def gold_bi_duckdb_posix(self) -> str:
+        """Return gold_bi_duckdb_path normalized with forward slashes."""
+        return _normalize_posix(self.gold_bi_duckdb_path)
 
     def gold_parquet_posix(self) -> str:
         """Return gold_parquet_uri normalized with forward slashes."""
