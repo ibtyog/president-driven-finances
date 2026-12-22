@@ -1170,7 +1170,8 @@ def run_gold_validation(
                 tables.append(TableGateResult(table, 0, False, [check]))
                 continue
 
-            df = con.execute(f'SELECT * FROM "{table}"').to_arrow_table().to_pandas()
+            with con.cursor() as read_cur:
+                df = read_cur.sql(f'SELECT * FROM "{table}"').to_arrow_table().to_pandas()
             exps = list(specs[table])
             if table != "agg_post_event_study":  # no posts attached to a candle is a valid state
                 exps.append(gx.expectations.ExpectTableRowCountToBeBetween(min_value=1, meta=_CRIT))

@@ -43,3 +43,29 @@ services:
     volumes:
       - ./data:/app/data
     restart: unless-stopped
+
+  superset:
+    build:
+      context: .
+      dockerfile: bi/Dockerfile
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "8088:8088"
+    environment:
+      SUPERSET_HOME: /app/superset_home
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:-pdf-local-dev-superset-secret-change-in-env}
+      SUPERSET_ADMIN_USERNAME: ${SUPERSET_ADMIN_USERNAME:-admin}
+      SUPERSET_ADMIN_PASSWORD: ${SUPERSET_ADMIN_PASSWORD:-admin}
+      SUPERSET_ADMIN_EMAIL: ${SUPERSET_ADMIN_EMAIL:-admin@pdf.local}
+      GOLD_BI_DUCKDB_PATH: /app/data/gold/gold_bi.duckdb
+    volumes:
+      # Mount the directory (NOT the single file) so atomic os.replace swaps of gold_bi.duckdb
+      # are visible immediately without hitting a stale inode.
+      - ./data/gold:/app/data/gold:ro
+      - superset_home:/app/superset_home
+    restart: unless-stopped
+
+volumes:
+  superset_home:
