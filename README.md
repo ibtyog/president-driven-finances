@@ -7,6 +7,7 @@ Event-study BI pipeline analyzing Donald Trump's Truth Social activity and crypt
 - `ingestion/` — Part 1 data collection (Truth Social archive, Binance 1m klines, and Mempool.space Bitcoin blocks → Bronze Parquet)
 - `etl/` — DuckDB/dbt Silver & Quarantine transformations, Great Expectations quality gates, `etl` CLI runner, and Dagster orchestration (`etl/orchestration/`)
 - `ai/` — Laya post classification (topic + market sentiment) into versioned Parquet; see [`ai/README.md`](ai/README.md) (`uv sync --extra ai`, `uv run ai classify`)
+- `bi/` — Apache Superset Docker setup connected read-only to `data/gold/gold_bi.duckdb`; see [`bi/README.md`](bi/README.md)
 - `tests/` — Automated test suite
 - `docs/` — Architecture decision records and implementation plans
 
@@ -55,7 +56,7 @@ Bronze Parquet files land under `data/bronze/`, persistent rotating ingestion lo
 - `SILVER_CANDLE_INTERVAL=30m` — Target Silver candle bucket size (`1m`, `5m`, `15m`, `30m`, `1h`, `4h`, `1d`).
 - `GOLD_DUCKDB_PATH=./data/gold/gold.duckdb` — DuckDB file with the Gold star schema (8 physical tables).
 - `GOLD_PARQUET_URI=./data/gold/parquet` — Parquet export of the Gold tables.
-- `GOLD_BI_DUCKDB_PATH=./data/gold/gold_bi.duckdb` — Validated read-only copy of `gold.duckdb`, published after the Gold gate passes (for Metabase).
+- `GOLD_BI_DUCKDB_PATH=./data/gold/gold_bi.duckdb` — Validated read-only copy of `gold.duckdb`, published atomically after the Gold gate passes (consumed by Apache Superset).
 - `AI_DATA_DIR=./data/ai`, `AI_MODEL_VERSION=laya_base_v1` — Laya predictions that Gold reads (`classifications/<version>/predictions.parquet`).
 - `DAGSTER_HOME=./data/dagster` — Dagster instance state directory (must be an absolute path when set for `dagster dev`; leave unset locally to use a temporary instance, or set to `/app/data/dagster` in Docker).
 - `DAGSTER_CRON_SCHEDULE=0 * * * *` — UTC cron schedule for `pipeline_schedule` (`full_pipeline_job`).
@@ -69,6 +70,13 @@ Run either the Dagster orchestrator (full Bronze -> Silver -> AI -> Gold pipelin
 # Start Dagster UI & daemon (http://localhost:3000)
 docker compose up -d --build dagster
 docker compose logs -f dagster
+
+# Start Apache Superset BI UI (http://localhost:8088, default login: admin / admin)
+docker compose up -d --build superset
+docker compose logs -f superset
+
+# Or run Dagster and Superset together (read-only snapshot avoids DuckDB lock conflicts)
+docker compose up -d --build dagster superset
 
 # Or run standalone Bronze ingestion only
 docker compose up -d --build ingestion
